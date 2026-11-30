@@ -270,8 +270,10 @@ def reap_idle(queue_idle: bool, *, registry: ChildRegistry = ACTIVE, now: float 
                 continue
         elif info.pid in waited and not (queue_idle and role in ("transcription", "speakers")):
             continue
-        text = f"{ROLE_TEXT.get(role, role)} (PID {info.pid}, seit {int(age)} s): {' '.join(info.cmdline)[:200]}"
-        log.warning("Übrig gebliebener Arbeitsprozess wird beendet: %s", text)
+        # the command line (paths of recording folders = meeting titles) only goes to the log, not into
+        # the returned/kept texts (they end up in audio-status.json and the diagnostics)
+        text = f"{ROLE_TEXT.get(role, role)} (PID {info.pid}, seit {int(age)} s)"
+        log.warning("Übrig gebliebener Arbeitsprozess wird beendet: %s: %s", text, " ".join(info.cmdline)[:200])
         kill(info)
         out.append(text)
     registry.reaped.extend(out)
@@ -318,9 +320,9 @@ def reap_orphans(*, lister: Callable[[], Iterable[ProcInfo]] | None = None,
             continue
         if info.role == "update" or alive(info.ppid, info.create_time):
             continue
-        text = (f"{ROLE_TEXT.get(info.role, info.role)} (PID {info.pid}, Elternprozess {info.ppid} beendet): "
-                f"{' '.join(info.cmdline)[:200]}")
-        log.warning("Verwaister Arbeitsprozess einer früheren Sitzung wird beendet: %s", text)
+        text = f"{ROLE_TEXT.get(info.role, info.role)} (PID {info.pid}, Elternprozess {info.ppid} beendet)"
+        log.warning("Verwaister Arbeitsprozess einer früheren Sitzung wird beendet: %s: %s", text,
+                    " ".join(info.cmdline)[:200])
         kill(info)
         out.append(text)
     ACTIVE.reaped.extend(out)
@@ -370,6 +372,7 @@ class WorkerGuard:
         self.clock = clock
         self.expect_heartbeat = False
         self.last_beat = clock()
+        self._last_check = self.last_beat
         self._writing_since: float | None = None
         self._thread: threading.Thread | None = None
 
@@ -394,11 +397,28 @@ class WorkerGuard:
             return "App liest die Ausgabe nicht mehr"
         return ""
 
+    def check(self) -> str:
+        """One periodic check (the guard thread). A gap much longer than ``check_s`` since the last
+        check means this process or the whole PC was suspended (sleep/hibernate: ``time.monotonic``
+        is ``GetTickCount64`` on Python 3.12 and counts the time asleep). The parent could not ping or
+        read meanwhile either - the heartbeat and the blocked-write timers start over instead of
+        ending a healthy worker right after the PC wakes up (the parent's next PING follows at once)."""
+        now = self.clock()
+        gap, self._last_check = now - self._last_check, now
+        if gap > max(3 * self.check_s, 30.0):
+            self.last_beat = now
+            if self._writing_since is not None:
+                self._writing_since = now
+            if self.parent and not self.parent_alive(self.parent):
+                return "App beendet (Elternprozess fehlt)"
+            return ""
+        return self.reason()
+
     def start(self) -> WorkerGuard:
         def run() -> None:
             while True:
                 time.sleep(self.check_s)
-                why = self.reason()
+                why = self.check()
                 if why:
                     print(f"{why} - Arbeitsprozess wird beendet", file=sys.stderr, flush=True)
                     self.exit_fn(4)

@@ -75,6 +75,7 @@ class Controller:
         self.current: Recording | None = None
         self._lock = threading.RLock()
         self._starting = False
+        self._stopping = 0  # stops in progress (streams/backend still open after self.recorder is cleared)
         self._notified: set[str] = set()
         self._stopped_at = float("-inf")  # time.monotonic() of the last stop
         self._session = 0  # increases with every started recording (stale auto-stops are ignored)
@@ -91,7 +92,7 @@ class Controller:
     @property
     def audio_busy(self) -> bool:
         """A recording runs or is being started (PortAudio may legitimately be initialised)."""
-        return self._starting or self.is_recording
+        return self._starting or self._stopping > 0 or self.is_recording
 
     def add_probe_endpoint(self, endpoint_id: str) -> None:
         if endpoint_id and endpoint_id not in self.probe_endpoints:
@@ -259,6 +260,7 @@ class Controller:
             if session is not None and session != self._session:
                 return None
             stopped_session = self._session
+            self._stopping += 1
             self.recorder = None
             self.current = None
             self.backend = None
@@ -267,11 +269,15 @@ class Controller:
         try:
             result = recorder.stop()
         finally:
-            if backend is not None:
-                try:
-                    backend.close()  # always, also when stopping a stream raised
-                except Exception:
-                    log.exception("Audio-Backend ließ sich nicht schließen")
+            try:
+                if backend is not None:
+                    try:
+                        backend.close()  # always, also when stopping a stream raised
+                    except Exception:
+                        log.exception("Audio-Backend ließ sich nicht schließen")
+            finally:
+                with self._lock:
+                    self._stopping -= 1
         stopped_at = self.clock().astimezone().isoformat()
         info: dict[str, Any] = {}
         if self.stop_info is not None:

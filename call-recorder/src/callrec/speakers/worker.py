@@ -121,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def run_in_child(job: dict[str, Any], work_dir: Path, progress: Callable[[float], None] = lambda f: None,
-                 command_prefix: list[str] | None = None) -> dict[str, Any]:
+                 command_prefix: list[str] | None = None, role: str | None = None) -> dict[str, Any]:
     """Parent side: run the job in ``python -m callrec.speakers.worker`` and return its result."""
     from callrec.asr.transcriber import (
         _CANCEL,
@@ -150,7 +150,7 @@ def run_in_child(job: dict[str, Any], work_dir: Path, progress: Callable[[float]
                 pass
 
     # control: stdin stays open (a pipe) while we wait - the worker ends when it closes (see watch_parent)
-    rc = run_child(cmd, work_dir / "diarize.log", feed, control=lambda proc: None)
+    rc = run_child(cmd, work_dir / "diarize.log", feed, control=lambda proc: None, role=role)
     if _CANCEL.is_set():
         raise TranscriptionCancelled("Verarbeitung abgebrochen.")
     if rc != 0 or not out_path.exists():

@@ -143,12 +143,14 @@ class WorkerOutput:
 
 
 def run_child(cmd: list[str], log_path: Path, feed: Callable[[str], None],
-              control: Callable[[Any], None] | None = None) -> int:
+              control: Callable[[Any], None] | None = None, role: str | None = None) -> int:
     """Start a worker process (below-normal priority, no console window), stream its stdout lines to
-    ``feed`` and its stderr to ``log_path``; registered for ``cancel_running_workers``."""
+    ``feed`` and its stderr to ``log_path``; registered for ``cancel_running_workers``. ``role``
+    overrides the role derived from the command line (e.g. a speaker worker of the benchmark, which
+    runs outside the processing queue and must not count as a leftover speaker separation)."""
     from callrec import children
 
-    role = children.role_for(cmd)
+    role = role or children.role_for(cmd)
     env = children.child_env(role, dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1"),
                              heartbeat=control is not None)
     log_path.parent.mkdir(parents=True, exist_ok=True)

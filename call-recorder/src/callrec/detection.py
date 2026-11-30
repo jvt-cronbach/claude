@@ -314,6 +314,7 @@ class DetectionService:
         events = self._calendar(now) if d.calendar_reminder else []
         recording = bool(self.controller.is_recording)
         active = False
+        teams: bool | None = False  # for the reminder logic; None = unknown (state kept)
         interval = float(d.poll_interval_s)
         if mode == "calendar_only":
             st.state = "nur Kalender (keine Audio-Abfrage)"
@@ -324,6 +325,10 @@ class DetectionService:
         elif recording:
             st.state = "Aufnahme läuft – die Erkennung pausiert (das Aufnahme-Ende prüft das Aufnahmegerät)"
             self._release_api()
+            # not probed: keep "call seen" (as the probe during a recording did up to 0.4.1), so a stop in
+            # the middle of the call does not trigger "Call erkannt – aufnehmen?" a few seconds later
+            self.detector.assume_active()
+            teams = None
         else:
             st.process_checks += 1
             family = self.family(list(d.teams_processes))
@@ -337,8 +342,10 @@ class DetectionService:
                 res = self._probe(family)
                 if res is None:  # another probe running / error: unknown, try again next round
                     active = False
+                    teams = None  # unknown: neither a new call nor the end of one (Bluetooth switch ...)
                 else:
                     active = res
+                    teams = res
                 self._active_rounds = self._active_rounds + 1 if active else 0
                 if active and self._active_rounds == 1:
                     self.on_call_suspected()
@@ -346,7 +353,7 @@ class DetectionService:
                 st.state = "Teams läuft – Abfrage des Kommunikationsgeräts"
             self.set_call_active(active)
         st.interval_s = interval
-        prompt = self.detector.update(self.wall(), active, recording, events)
+        prompt = self.detector.update(self.wall(), teams, recording, events)
         if prompt is not None:
             log.info("Erinnerung: %s", prompt.reason)
             self.post_prompt(prompt)

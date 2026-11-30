@@ -108,7 +108,8 @@ def diarize_timer(cfg: Config):  # type: ignore[no-untyped-def]
         from callrec.speakers.worker import run_in_child
 
         t0 = time.monotonic()
-        run_in_child(speaker_job(cfg, wav, threads), wav.parent / "diarize")
+        # role "benchmark": runs outside the processing queue - the idle reaping must leave it alone
+        run_in_child(speaker_job(cfg, wav, threads), wav.parent / "diarize", role="benchmark")
         return time.monotonic() - t0
 
     return run

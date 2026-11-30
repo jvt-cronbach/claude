@@ -389,6 +389,10 @@ class WebWindows:
             if win is None or shown or now - self._last_used.get(name, now) < self.DISPOSE_AFTER_S:
                 continue
             with self._create_lock:
+                # re-check under the lock: ensure() on another thread may have just handed it out
+                if (getattr(self, name) is not win or (self.toast_shown if name == "toast" else self.indicator_shown)
+                        or now - self._last_used.get(name, now) < self.DISPOSE_AFTER_S):
+                    continue
                 self._disposing.add(name)
                 setattr(self, name, None)
                 try:

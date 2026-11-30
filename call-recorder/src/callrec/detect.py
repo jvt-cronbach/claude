@@ -66,14 +66,17 @@ class CallDetector:
     def update(
         self,
         now: datetime,
-        teams_mic_active: bool,
+        teams_mic_active: bool | None,
         recording: bool,
         events: list[CalendarEvent] | None = None,
     ) -> Prompt | None:
+        """``teams_mic_active=None``: not probed / unknown this round - the state is kept."""
         prompt: Prompt | None = None
 
         # Teams audio capture session (rising edge, debounced)
-        if teams_mic_active:
+        if teams_mic_active is None:
+            pass
+        elif teams_mic_active:
             self._active_count += 1
         else:
             self._active_count = 0
@@ -97,6 +100,11 @@ class CallDetector:
             return None
         self._last_prompt = now
         return prompt
+
+    def assume_active(self) -> None:
+        """A recording runs (the session is not probed meanwhile): treat the call as already seen, as
+        a probe during the recording would have - stopping mid-call must not ask "Call erkannt" again."""
+        self._teams_was_active = True
 
     def snooze(self, now: datetime) -> None:
         """User answered 'no' - stay quiet for the cooldown period."""
