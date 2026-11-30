@@ -74,10 +74,17 @@ def watch_parent(stream: Any, on_gone: Callable[[], None] | None = None) -> Any:
         print("App beendet - Sprechertrennung wird beendet", file=sys.stderr, flush=True)
         os._exit(4)
 
+    from callrec import children
+
+    guard = children.GUARD
+    if guard is not None:
+        guard.heartbeats_expected()
+
     def run() -> None:
         try:
             for _line in stream:
-                pass
+                if guard is not None:
+                    guard.beat()
         except (OSError, ValueError):
             pass
         (on_gone or gone)()
@@ -96,6 +103,10 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     from callrec.asr.worker import lower_priority
 
+    if argv is None:  # a real worker process: end when the app is gone or forgot us
+        from callrec.children import worker_guard
+
+        worker_guard()
     lower_priority()
     if args.watch_parent and sys.stdin is not None:
         watch_parent(sys.stdin)

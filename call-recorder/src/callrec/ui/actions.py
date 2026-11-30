@@ -99,6 +99,8 @@ class AppActions:
         self.quit_handler: Callable[[], None] = lambda: None
         self.show_window_handler: Callable[[], None] = lambda: None
         self.autostop: Any = None  # AutoStopRunner (countdown banner in the main window), set by the app
+        self.detection: Any = None  # DetectionService (started/stopped when the settings are saved)
+        self.housekeeping: Any = None  # Housekeeping (audio watchdog, leftover workers, diagnostics)
         # recordings with an open question or dialog (after-recording question, speaker assignment):
         # never deleted automatically meanwhile (not in the queue, so Controller.is_busy cannot see them)
         self._held: dict[str, int] = {}  # paths.folder_key -> number of open questions/dialogs
@@ -671,18 +673,10 @@ class AppActions:
         return self.retranscribe(rec, language=language, preset=preset, profile=profile)
 
     def settings(self, tab: str = "") -> bool:
-        mics: list[str] = []
-        outs: list[str] = []
-        if sys.platform == "win32" and not self.controller.is_recording:
-            try:
-                from callrec.audio.wasapi import WasapiBackend
+        # names of the endpoints only (no PortAudio, no device opened); read once per settings dialog
+        from callrec.audio.wasapi import endpoint_names
 
-                b = WasapiBackend()
-                mics = [d.name for d in b.capture_devices()]
-                outs = b.render_device_names()
-                b.close()
-            except Exception:
-                log.exception("Geräteliste nicht verfügbar")
+        mics, outs = endpoint_names()
         base = load_config(preset="")  # edit config.toml itself, not the preset overlay
         if not self.dialogs.edit_settings(base, mics, outs, save_config, initial_tab=tab, autostart=self.autostart):
             return False
@@ -704,6 +698,8 @@ class AppActions:
             # the calendar source depends on calendar.client_id: rebuild it in the shared service
             self.controller.calendar.source = build_calendar_service(self.cfg).source
             self.ui.show_overlay = self.cfg.ui.show_overlay
+            if self.detection is not None:
+                self.detection.apply_config()  # [detection] enabled/mode take effect at once
         except Exception as exc:
             self.ui.notify("Konfiguration", str(exc))
         for fn in list(self.on_config_changed):

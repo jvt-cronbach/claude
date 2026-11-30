@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import re
@@ -663,8 +664,7 @@ def cmd_devices(args: argparse.Namespace) -> int:
     from callrec.audio.wasapi import WasapiBackend
 
     cfg = load_config()
-    b = WasapiBackend(cfg.detection.teams_processes)
-    try:
+    with WasapiBackend(cfg.detection.teams_processes) as b:
         print("Mikrofone (WASAPI):")
         for d in b.capture_devices():
             print(f"  [{d.id}] {describe(d)}")
@@ -673,8 +673,50 @@ def cmd_devices(args: argparse.Namespace) -> int:
             print(f"  [{d.id}] {describe(d)}")
         mic, loop = b.resolve_devices(cfg.audio.mic_device, cfg.audio.loopback_device)
         print(f"\nAktuelle Auswahl:\n  Mikrofon:   {describe(mic)}\n  Gegenseite: {describe(loop)}")
-    finally:
-        b.close()
+    return 0
+
+
+def cmd_audio_status(args: argparse.Namespace) -> int:
+    """What the running app holds and does with the audio devices (from its status file), optionally
+    with a live, read-only listing of the endpoints and sessions."""
+    from callrec import audiodiag
+    from callrec.detection import remembered_endpoints
+    from callrec.housekeeping import status_file
+
+    if getattr(args, "forget_endpoints", False):
+        remembered_endpoints().forget_all()
+        print("Gemerkte Teams-Geräte vergessen (die Erkennung fragt wieder nur das Kommunikationsgerät ab).")
+    p = status_file()
+    st: dict[str, Any] | None
+    try:
+        st = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        st = None
+    live = audiodiag.live_listing() if args.live else None
+    if args.json:
+        print(json.dumps({"status": st, "listing": live}, ensure_ascii=False, indent=2))
+        return 0
+    if st is None:
+        print(f"Kein Status der laufenden App gefunden ({p}). Läuft CallRecorder? Er wird alle 30 s geschrieben.")
+    else:
+        try:
+            import time as _t
+
+            age = _t.time() - p.stat().st_mtime
+            if age > 120:
+                print(f"Hinweis: Der Status ist {int(age)} s alt – die App läuft vermutlich nicht mehr.\n")
+        except OSError:
+            pass
+        print("\n".join(audiodiag.status_lines(st)))
+    remembered = remembered_endpoints().load()
+    print("\nGemerkte Teams-Geräte (werden zusätzlich abgefragt): " +
+          (", ".join(f"{r.get('name') or r.get('id')} (zuletzt {r.get('seen_at', '')[:16]})" for r in remembered)
+           or "keine"))
+    if live is not None:
+        print()
+        print("\n".join(audiodiag.listing_lines(live)))
+    elif sys.platform == "win32":
+        print("\nLive-Liste der Geräte und Sitzungen: callrec audio-status --live")
     return 0
 
 
@@ -785,7 +827,9 @@ def run_whisper_download(model: str, download_root: Path, out: Callable[[str], N
     status = status or ConsoleStatus()
     cmd = [*(command_prefix or [console_python(), "-m", "callrec.asr.worker"]),
            "--download-only", "--model", model, "--download-root", str(download_root)]
-    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+    from callrec import children
+
+    env = children.child_env("download", dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1"))
     from callrec.asr.transcriber import CREATE_NO_WINDOW
 
     # no console window flashing up when started from the main window (pythonw.exe)
@@ -793,6 +837,7 @@ def run_whisper_download(model: str, download_root: Path, out: Callable[[str], N
                             creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0)
     assert proc.stdout is not None
     _DOWNLOADS.add(proc)
+    children.ACTIVE.add(proc, "download", cmd)
     display = DownloadDisplay()
     failure = ""
     try:
@@ -814,6 +859,7 @@ def run_whisper_download(model: str, download_root: Path, out: Callable[[str], N
         return 130
     finally:
         _DOWNLOADS.discard(proc)
+        children.ACTIVE.remove(proc)
     status.finish()
     if rc == 0 and display.final:
         out(display.final)
@@ -1228,7 +1274,13 @@ def build_parser() -> argparse.ArgumentParser:
     ev.add_argument("--ics")
     ev.set_defaults(func=cmd_event)
 
-    sub.add_parser("devices", help="Audiogeräte anzeigen").set_defaults(func=cmd_devices)
+    sub.add_parser("devices", help="Audiogeräte anzeigen (initialisiert PortAudio = volle Geräteprüfung)").set_defaults(
+        func=cmd_devices)
+    au = sub.add_parser("audio-status", help="Was CallRecorder an Audiogeräten hält und abfragt (Diagnose)")
+    au.add_argument("--live", action="store_true", help="zusätzlich Geräte und Audio-Sitzungen jetzt auflisten (nur lesend)")
+    au.add_argument("--json", action="store_true", help="Ausgabe als JSON")
+    au.add_argument("--forget-endpoints", action="store_true", help="gemerkte Teams-Geräte vergessen")
+    au.set_defaults(func=cmd_audio_status)
 
     m = sub.add_parser("models", help="Modelle laden (download), installierte Whisper-Modelle anzeigen (list) "
                        "oder löschen (remove <Name>)")

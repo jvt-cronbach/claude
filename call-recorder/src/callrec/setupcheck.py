@@ -38,6 +38,7 @@ A_RECHECK = "recheck"
 A_AUTOSTART_ON = "autostart:on"
 A_AUTOSTART_OFF = "autostart:off"
 A_UPDATES = "updates"
+A_CHECK_DEVICES = "check_devices"  # the real PortAudio check (opens the device list of every endpoint)
 
 
 @dataclass
@@ -54,17 +55,58 @@ class CheckItem:
 # individual checks
 # ---------------------------------------------------------------------------
 def check_audio(cfg: Config, resolve: Callable[[str, str], tuple[Any, Any]] | None) -> CheckItem:
-    """``resolve(mic_pref, loopback_pref)`` -> (mic, loopback) device specs, or None off Windows."""
+    """``resolve(mic_pref, loopback_pref)`` -> (mic, loopback) device specs, or None off Windows.
+
+    The full check with PortAudio - only on "Geräte prüfen" (it activates every endpoint)."""
     title = "Audiogeräte (Mikrofon und Gegenseite)"
-    fix = [("Geräte einstellen …", A_SETTINGS_GENERAL)]
+    fix = [("Geräte prüfen", A_CHECK_DEVICES), ("Geräte einstellen …", A_SETTINGS_GENERAL)]
     if resolve is None:
-        return CheckItem("audio", title, UNKNOWN, "Nur unter Windows prüfbar.", actions=fix)
+        return CheckItem("audio", title, UNKNOWN, "Nur unter Windows prüfbar.", actions=fix[1:])
     try:
         mic, loop = resolve(cfg.audio.mic_device, cfg.audio.loopback_device)
     except Exception as exc:
         return CheckItem("audio", title, ERROR, f"Keine passenden Audiogeräte gefunden: {exc}. Headset anschließen, "
-                         "dann „Erneut prüfen“ – oder das Gerät in den Einstellungen fest wählen.", actions=fix)
-    return CheckItem("audio", title, OK, f"Mikrofon: {mic.name}\nGegenseite (Ausgabegerät): {loop.name}", actions=fix)
+                         "dann „Geräte prüfen“ – oder das Gerät in den Einstellungen fest wählen.", actions=fix)
+    return CheckItem("audio", title, OK, f"Mikrofon: {mic.name}\nGegenseite (Ausgabegerät): {loop.name}\n"
+                     "Vollständig geprüft (Aufnahmegeräte geöffnet und wieder geschlossen).", actions=fix)
+
+
+def check_audio_names(cfg: Config, defaults: Callable[[], dict[str, Any]] | None) -> CheckItem:
+    """Light check from the endpoint names only (no PortAudio, no device opened): which devices a
+    recording would use. ``defaults()`` -> {"mic", "out", "mics", "outs"} (see
+    :func:`callrec.audio.wasapi.communication_defaults`)."""
+    from callrec.audio.devices import base_name
+
+    title = "Audiogeräte (Mikrofon und Gegenseite)"
+    fix = [("Geräte prüfen", A_CHECK_DEVICES), ("Geräte einstellen …", A_SETTINGS_GENERAL)]
+    if defaults is None:
+        return CheckItem("audio", title, UNKNOWN, "Nur unter Windows prüfbar.", actions=fix[1:])
+    try:
+        d = defaults()
+    except Exception as exc:
+        return CheckItem("audio", title, WARN, f"Geräteliste von Windows nicht lesbar: {exc}. „Geräte prüfen“ "
+                         "versucht es mit dem vollständigen Test.", actions=fix)
+
+    def pick(pref: str, default: str, names: list[str], what: str) -> tuple[str, str]:
+        if pref.strip().lower() == "auto":
+            if default:
+                return default, ""
+            return "", f"Kein Windows-Standardgerät für Kommunikation ({what})."
+        wanted = base_name(pref).casefold()
+        if any(base_name(n).casefold() == wanted for n in names):
+            return pref, ""
+        return pref, f"„{pref}“ ist gerade nicht angeschlossen – bei der Aufnahme wird das Standardgerät verwendet."
+
+    mic, p1 = pick(cfg.audio.mic_device, str(d.get("mic") or ""), list(d.get("mics") or []), "Mikrofon")
+    out, p2 = pick(cfg.audio.loopback_device, str(d.get("out") or ""), list(d.get("outs") or []), "Wiedergabe")
+    problems = [p for p in (p1, p2) if p]
+    auto = " (Windows-Kommunikationsgerät; telefoniert Teams über ein anderes, wird beim Start dieses genommen)"
+    detail = (f"Mikrofon: {mic or '–'}{auto if cfg.audio.mic_device.strip().lower() == 'auto' and mic else ''}\n"
+              f"Gegenseite (Ausgabegerät): {out or '–'}\n"
+              + ("\n".join(problems) + "\n" if problems else "")
+              + "Nur die Gerätenamen wurden gelesen; „Geräte prüfen“ öffnet die Geräte zum vollständigen Test.")
+    state = ERROR if not mic or not out else (WARN if problems else OK)
+    return CheckItem("audio", title, state, detail, actions=fix)
 
 
 def check_whisper(cfg: Config, selected: Callable[[], tuple[str, str]], find: Callable[[str], Any]) -> CheckItem:
@@ -300,20 +342,34 @@ def summary_line(items: list[CheckItem]) -> tuple[bool, str]:
 # real probes (Windows / installed packages); used by the app
 # ---------------------------------------------------------------------------
 def real_audio_resolver(cfg: Config) -> Callable[[str, str], tuple[Any, Any]] | None:
+    """The full PortAudio check ("Geräte prüfen"): initialises PortAudio, resolves, terminates."""
     if sys.platform != "win32":
         return None
 
     def resolve(mic: str, loop: str) -> tuple[Any, Any]:
         from callrec.audio.wasapi import WasapiBackend, com_initialized
 
-        with com_initialized():
-            b = WasapiBackend(cfg.detection.teams_processes)
-            try:
-                return b.resolve_devices(mic, loop)
-            finally:
-                b.close()
+        with com_initialized(), WasapiBackend(cfg.detection.teams_processes) as b:
+            return b.resolve_devices(mic, loop)
 
     return resolve
+
+
+def real_audio_names(cfg: Config | None = None) -> Callable[[], dict[str, Any]] | None:
+    """Endpoint names only (no PortAudio): the setup checklist at the start and after settings. With
+    "auto" devices only the two communications defaults are read; the list of all endpoints only
+    when a device is chosen by name (to say whether it is plugged in)."""
+    if sys.platform != "win32":
+        return None
+    fixed = cfg is not None and (cfg.audio.mic_device.strip().lower() != "auto"
+                                 or cfg.audio.loopback_device.strip().lower() != "auto")
+
+    def defaults() -> dict[str, Any]:
+        from callrec.audio.wasapi import communication_defaults
+
+        return communication_defaults(lists=fixed)
+
+    return defaults
 
 
 def real_selected_whisper(cfg: Config) -> Callable[[], tuple[str, str]]:
@@ -357,7 +413,7 @@ def real_signed_in(cfg: Config) -> Callable[[], str | None]:
     return who
 
 
-def run_all(cfg: Config, summary_test: tuple[str, bool] | None = None, *, resolve: Any = "real",
+def run_all(cfg: Config, summary_test: tuple[str, bool] | None = None, *, resolve: Any = "real",  # | "portaudio"
             selected: Any = None, find: Any = None, key_present: Any = None, signed_in: Any = None,
             preview: Any = "real", autostart: Any = None) -> list[CheckItem]:
     """All checks with the real probes (each probe replaceable for tests). Runs on a worker thread."""
@@ -370,8 +426,14 @@ def run_all(cfg: Config, summary_test: tuple[str, bool] | None = None, *, resolv
             log.exception("Prüfung %s fehlgeschlagen", key)
             return CheckItem(key, title, UNKNOWN, f"Prüfung fehlgeschlagen: {exc}")
 
-    res = real_audio_resolver(cfg) if resolve == "real" else resolve
-    items.append(safe(lambda: check_audio(cfg, res), "audio", "Audiogeräte"))
+    if resolve == "real":  # names only - never PortAudio at the start / when opening a page
+        names = real_audio_names(cfg)
+        items.append(safe(lambda: check_audio_names(cfg, names), "audio", "Audiogeräte"))
+    elif resolve == "portaudio":  # the explicit "Geräte prüfen"
+        res = real_audio_resolver(cfg)
+        items.append(safe(lambda: check_audio(cfg, res), "audio", "Audiogeräte"))
+    else:
+        items.append(safe(lambda: check_audio(cfg, resolve), "audio", "Audiogeräte"))
     items.append(safe(lambda: check_whisper(cfg, selected or real_selected_whisper(cfg), find or real_find_whisper),
                       "whisper", "Whisper-Modell"))
     t, ok = summary_test if summary_test else (None, None)

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -274,6 +275,42 @@ def event_label(ev: Any, now: Any = None) -> str:
     n = len(ev.participants()) if hasattr(ev, "participants") else 0
     people = f", {n} Pers." if n else ""
     return f"{times}  {ev.subject}{online}{people}" + (f"  [{', '.join(marks)}]" if marks else "")
+
+
+def event_lines(ev: Any, now: datetime | None = None, with_date: bool = False, names: int = 0) -> tuple[str, str]:
+    """(time + title, details) of a calendar event."""
+    from callrec.calendar.selection import demotion
+
+    start, end = ev.start.astimezone(), ev.end.astimezone()
+    if getattr(ev, "is_all_day", False):
+        times = "ganztägig"
+    elif start.date() != end.date():
+        times = f"{start:%d.%m. %H:%M}–{end:%d.%m. %H:%M}"
+    else:
+        times = (f"{start:%d.%m.} " if with_date else "") + f"{start:%H:%M}–{end:%H:%M}"
+    parts = ev.participants() if hasattr(ev, "participants") else []
+    details = []
+    org = ev.organizer.display if getattr(ev, "organizer", None) else ""
+    if org:
+        details.append(f"Organisation: {org}")
+    people = f"{len(parts)} Teilnehmende"
+    if names and parts:
+        people += ": " + ", ".join(p.display for p in parts[:names]) + (
+            f" und {len(parts) - names} weitere" if len(parts) > names else "")
+    details.append(people)
+    if getattr(ev, "is_online", False):
+        details.append("Teams")
+    why = demotion(ev)
+    if why and why != "ganztägig":
+        details.append(why)
+    if now is not None and ev.end < now:
+        details.append("vorbei")
+    return f"{times}  {ev.subject}", " · ".join(details)
+
+
+def filter_indices(items: Sequence[tuple[str, str]], query: str) -> list[int]:
+    q = query.strip().casefold()
+    return [i for i, (a, b) in enumerate(items) if not q or q in f"{a} {b}".casefold()]
 
 
 MANUAL_EVENT = "Ohne Termin – Titel und Teilnehmende selbst eingeben"

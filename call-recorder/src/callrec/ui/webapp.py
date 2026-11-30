@@ -94,10 +94,14 @@ class WebCore:
         self.pending_route = ""
         self.setup_summary: dict[str, Any] = {"ready": True, "text": "", "open": 0}
         self._audio_item: Any = None
+        self._device_names: tuple[float, list[str], list[str]] | None = None
+        self.detection: Any = None
+        self.housekeeping: Any = None
         self._summary_test: tuple[str, bool] | None = None
         self._download_text = ""
         self._bench_running = False
         self.windows: Any = None
+        self.on_window_created: list[Callable[[Any], None]] = []
         self.server: Any = None
         self.restart_args: list[str] | None = None
         self.stop_event = threading.Event()
@@ -191,14 +195,16 @@ class WebCore:
         return win.create_file_dialog(webview.FileDialog.OPEN, file_types=file_types)
 
     # ------------------------------------------------------------------ setup checklist
-    def run_checks(self, force_audio: bool = False) -> dict[str, Any]:
+    def run_checks(self, force_audio: bool = False, full_audio: bool = False) -> dict[str, Any]:
+        """``force_audio``: read the device names again; ``full_audio``: the real PortAudio check
+        ("Geräte prüfen" - the only path besides a recording start that initialises PortAudio)."""
         from callrec import setupcheck
         from callrec.ui.dto import checks
 
-        recording = self.controller.is_recording
-        resolve: Any = "real"
+        recording = self.controller.audio_busy
+        resolve: Any = "portaudio" if full_audio else "real"
         previous = self._audio_item
-        if recording or (previous is not None and not force_audio):
+        if recording or (previous is not None and not force_audio and not full_audio):
             resolve = None
         items = setupcheck.run_all(self.cfg, self._summary_test, resolve=resolve, autostart=self.actions.autostart)
         if resolve is None:
@@ -211,6 +217,22 @@ class WebCore:
         self.setup_summary = {"ready": res["ready"], "text": res["summary"], "open": res["open"]}
         self.events.emit("checks", res)
         return res
+
+    def audio_diagnostics(self, live: bool = False) -> dict[str, Any]:
+        from callrec import audiodiag
+
+        hk = self.housekeeping
+        st = hk.status() if hk is not None else {}
+        out: dict[str, Any] = {"lines": audiodiag.status_lines(st) if st else ["Noch nicht verfügbar."]}
+        w = self.windows
+        if w is not None:
+            out["lines"].append(f"Begleitfenster: Aufnahme-Anzeige {'offen' if w.indicator is not None else 'nicht erstellt'}"
+                                f", „Call erkannt“ {'offen' if w.toast is not None else 'nicht erstellt'} "
+                                f"(erstellt {w.created['indicator']}/{w.created['toast']}, wieder geschlossen "
+                                f"{w.disposed['indicator']}/{w.disposed['toast']})")
+        if live:
+            out["listing"] = audiodiag.listing_lines(audiodiag.live_listing())
+        return out
 
     def setup_action(self, key: str) -> dict[str, Any]:
         from callrec import setupcheck
@@ -242,6 +264,14 @@ class WebCore:
             self.loop.post(a.open_readme)
         elif key == setupcheck.A_RECHECK:
             threading.Thread(target=lambda: self.run_checks(True), name="checks", daemon=True).start()
+        elif key == setupcheck.A_CHECK_DEVICES:
+            if self.controller.audio_busy:
+                return {"error": "Während einer Aufnahme werden die Geräte nicht geprüft."}
+
+            def full() -> None:
+                self.events.emit("checks_busy", {"text": "Audiogeräte werden vollständig geprüft …"})
+                self.run_checks(True, full_audio=True)
+            threading.Thread(target=full, name="checks", daemon=True).start()
         elif key == setupcheck.A_UPDATES:
             self.loop.post(lambda: a.check_updates())
         elif key in (setupcheck.A_AUTOSTART_ON, setupcheck.A_AUTOSTART_OFF):
@@ -263,18 +293,7 @@ class WebCore:
         from callrec.ui.settingsmodel import schema
 
         base = load_config(preset="")
-        mics: list[str] = []
-        outs: list[str] = []
-        if sys.platform == "win32" and not self.controller.is_recording:
-            try:
-                from callrec.audio.wasapi import WasapiBackend
-
-                b = WasapiBackend()
-                mics = [d.name for d in b.capture_devices()]
-                outs = b.render_device_names()
-                b.close()
-            except Exception:
-                log.exception("Geräteliste nicht verfügbar")
+        mics, outs = self.device_names()
         st = self.actions.autostart.status() if self.actions.autostart is not None else None
         key, source = apikey.load_key()
         return {
@@ -287,6 +306,17 @@ class WebCore:
             "paths": {"presets": str(paths.presets_dir()), "prompts": str(paths.prompts_dir())},
             "speed": self.speed_info(base),
         }
+
+    def device_names(self, max_age_s: float = 30.0) -> tuple[list[str], list[str]]:
+        """Endpoint friendly names for the settings (no PortAudio; cached for one settings visit)."""
+        cached = self._device_names
+        if cached is not None and time.monotonic() - cached[0] < max_age_s:
+            return cached[1], cached[2]
+        from callrec.audio.wasapi import endpoint_names
+
+        mics, outs = endpoint_names()
+        self._device_names = (time.monotonic(), mics, outs)
+        return mics, outs
 
     def speed_info(self, cfg: Config | None = None) -> dict[str, Any]:
         from callrec.asr.benchmark import speed_overview
@@ -547,20 +577,35 @@ def run_web_app(cfg: Config, log_file: Path | None, start_minimized: bool = Fals
     main = webview.create_window(version_text(), url=server.url("index.html") + f"?theme={cfg.ui.theme}", js_api=Bridge(core), width=1280,
                                  height=820, min_size=(900, 600), hidden=True, background_color=bg,
                                  text_select=True)
-    indicator = webview.create_window("CallRecorder – Aufnahme", url=server.url("indicator.html") + f"?theme={cfg.ui.theme}",
+    assert main is not None
+
+    def companion(name: str) -> Any:
+        """Created on first use (call suspected, recording started), disposed when unused - see WebWindows."""
+        if name == "indicator":
+            w = webview.create_window("CallRecorder – Aufnahme", url=server.url("indicator.html") + f"?theme={cfg.ui.theme}",
                                       js_api=CompanionApi(core, "indicator"), width=380, height=64, frameless=True,
                                       easy_drag=True, on_top=True, focus=False, hidden=True, resizable=False,
                                       background_color=bg, shadow=True)
-    toast = webview.create_window("CallRecorder – Call erkannt", url=server.url("toast.html") + f"?theme={cfg.ui.theme}",
-                                  js_api=CompanionApi(core, "toast"), width=400, height=252, frameless=True,
-                                  easy_drag=False, on_top=True, focus=False, hidden=True, resizable=False,
-                                  background_color=bg, shadow=True)
-    assert main is not None
-    windows = WebWindows(main, indicator, toast)
-    core.windows = windows
-    for name, w in (("main", main), ("indicator", indicator), ("toast", toast)):
+        else:
+            w = webview.create_window("CallRecorder – Call erkannt", url=server.url("toast.html") + f"?theme={cfg.ui.theme}",
+                                      js_api=CompanionApi(core, "toast"), width=400, height=252, frameless=True,
+                                      easy_drag=False, on_top=True, focus=False, hidden=True, resizable=False,
+                                      background_color=bg, shadow=True)
+        if w is None:
+            return None
         core.events.attach(name, w)
         _guard_navigation(w, server)
+        # Alt+F4 on the indicator/prompt: refused (the window is reused) - unless it is being disposed
+        w.events.closing += lambda: bool(windows.allow_close(name))
+        for fn in list(core.on_window_created):
+            fn(w)
+        return w
+
+    windows = WebWindows(main, factory=companion, emit=core.events.emit)
+    windows.on_disposed = core.events.detach
+    core.windows = windows
+    core.events.attach("main", main)
+    _guard_navigation(main, server)
 
     def on_closing() -> bool:
         if windows.quitting:
@@ -569,13 +614,6 @@ def run_web_app(cfg: Config, log_file: Path | None, start_minimized: bool = Fals
         return False
 
     main.events.closing += on_closing
-
-    def companion_closing() -> bool:  # Alt+F4 on the indicator/prompt: refused (the window is reused)
-        return bool(windows.quitting)
-
-    for w in (indicator, toast):
-        if w is not None:
-            w.events.closing += companion_closing
     started = threading.Event()
 
     def boot() -> None:
@@ -682,7 +720,7 @@ def _boot(core: WebCore, start_minimized: bool) -> None:
     from callrec import autostop as autostop_mod
     from callrec.hotkey import GlobalHotkey, HotkeyError, parse_hotkey
     from callrec.postcall import startup_work
-    from callrec.ui.app import detection_loop, schedule_daily_update_check
+    from callrec.ui.app import schedule_daily_update_check
     from callrec.ui.tray import TrayIcon
 
     cfg = core.cfg
@@ -692,7 +730,9 @@ def _boot(core: WebCore, start_minimized: bool) -> None:
     ui, actions, controller, queue = core.ui, core.actions, core.controller, core.queue
     windows = core.windows
 
-    probe = autostop_mod.windows_probe(lambda: cfg.detection.teams_processes) if sys.platform == "win32" else None
+    from callrec.ui.app import build_autostop_probe, build_detection
+
+    probe = build_autostop_probe(cfg, controller)
     autostop = autostop_mod.AutoStopRunner(
         lambda: cfg.autostop, controller, core.loop.post, ui.notify, probe=probe,
         thread_context=autostop_mod.windows_thread_context if sys.platform == "win32" else autostop_mod._no_context,
@@ -713,6 +753,8 @@ def _boot(core: WebCore, start_minimized: bool) -> None:
 
     def quit_app() -> None:
         autostop.shutdown()
+        if core.detection is not None:
+            core.detection.stop()
         if controller.is_recording:
             controller.stop("app_quit")
         queue.shutdown()
@@ -737,8 +779,7 @@ def _boot(core: WebCore, start_minimized: bool) -> None:
 
     session = SessionEnd(lambda: core.loop.call(actions.end_session, timeout=STOP_TIMEOUT_S),
                          lambda: core.loop.post(quit_app), pump=winforms_pump())
-    all_windows = [w for w in (windows.main, getattr(windows, "indicator", None), getattr(windows, "toast", None))
-                   if w is not None]
+    all_windows = [windows.main]
     installed = {"n": install_winforms(all_windows, session) if sys.platform == "win32" else len(all_windows)}
 
     def install_later() -> None:  # a form that did not exist yet at the start
@@ -747,6 +788,9 @@ def _boot(core: WebCore, start_minimized: bool) -> None:
             core.loop.after(2000, install_later)
 
     core.loop.after(2000, install_later)
+    if sys.platform == "win32":
+        # companion windows created later: their forms answer the session end, too
+        core.on_window_created.append(lambda w: core.loop.post(lambda: install_winforms([w], session)))
     tray_actions: dict[str, Any] = {
         "show_window": lambda: windows.show_main(activate=True),
         "toggle": actions.toggle,
@@ -783,9 +827,23 @@ def _boot(core: WebCore, start_minimized: bool) -> None:
             core.loop.post(functools.partial(actions.ask_after_recording, rec))
         else:
             core.loop.post(functools.partial(controller.process, rec))
-    if cfg.detection.enabled and sys.platform == "win32":
-        threading.Thread(target=detection_loop, args=(cfg, controller, ui, core.stop_event), name="detect",
-                         daemon=True).start()
+    from callrec.housekeeping import TICK_S, Housekeeping
+
+    # a call is probably starting: create the prompt/indicator windows now, so the first show is quick
+    core.detection = build_detection(cfg, controller, core.loop.post, on_call_suspected=windows.precreate)
+    actions.detection = core.detection
+    if sys.platform == "win32":
+        core.detection.apply_config()  # mode "off" (or enabled = false): no thread at all
+    core.housekeeping = Housekeeping(controller, queue, ui.notify, core.detection)
+    actions.housekeeping = core.housekeeping
+    core.housekeeping.start_orphan_check()
+
+    def hygiene() -> None:
+        core.housekeeping.tick()
+        windows.dispose_idle()
+        core.loop.after(int(TICK_S * 1000), hygiene)
+
+    core.loop.after(int(TICK_S * 1000), hygiene)
     core.loop.after(3000, actions.show_update_result)
     actions.schedule_retention()  # automatic deletion of old recordings: at the start, then daily
     actions.schedule_profile_repair()  # once after the update to 0.4.1: rebuild/link the voice profiles

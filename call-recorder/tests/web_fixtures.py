@@ -155,6 +155,10 @@ def build(root: Path) -> dict[str, Any]:
     ev_past = make_event("Vertriebsrunde Nord", start=now - timedelta(hours=5), minutes=60, is_online=True)
     events = [ev_now, ev_next, ev_past]
     out["calendar"] = {**dto.calendar_events(events, "graph", "", lambda e: e is ev_now, now), "connected": True}
+    out["calendar_many"] = {**dto.calendar_events(many_events(now, people), "graph", "", lambda e: False, now),
+                            "connected": True}
+    out["event_many"] = {"title": "Jour fixe", "when": "19.11.2026, 14:00 Uhr",
+                         "events": [dto.event_choice(e) for e in many_events(now, people)]}
     out["calendar_none"] = {"events": [], "source": "manual", "connected": False,
                             "message": "Kein Microsoft-Kalender verbunden (optional) – Titel und Teilnehmende beim Start eingeben."}
     me = Person("Martina Ehlers", "m.ehlers@nordhafen.example", "self")
@@ -209,6 +213,36 @@ def build(root: Path) -> dict[str, Any]:
     ])
     for i in infos:
         out["detail"][i.id]["_title_raw"] = i.title
+    return out
+
+
+LONG_TITLES = [
+    "Abstimmung Generalunternehmer Neubau Hafenkante Bauabschnitt 3 – Nachtragsmanagement, Terminplan und Mängelliste",
+    "Quartalsgespräch Vertrieb Nord mit Geschäftsführung, Controlling und Regionalleitung – Planung des kommenden Jahres",
+    "Workshop Datenschutz-Folgenabschätzung für das neue Kundenportal (Auftragsverarbeitung, Löschkonzept, Rollen)",
+    "Rückruf Steuerberatung Krämer",
+    "Jour fixe",
+]
+
+
+def many_events(now: datetime, people: list[Person]) -> list[Any]:
+    """25 events of one day: long German titles (up to 120 characters), all-day, cancelled, declined,
+    many participants - for the event pickers."""
+    out = []
+    base = now.replace(hour=7, minute=0, second=0, microsecond=0)
+    for i in range(25):
+        title = LONG_TITLES[i % len(LONG_TITLES)]
+        if i % 5 == 0:
+            title = (title + " – Fortsetzung Teil " + str(i // 5 + 1) + " mit allen Gewerken")[:120]
+        kw: dict[str, Any] = {"id": f"ev{i}", "is_online": i % 2 == 0,
+                              "attendees": [Person(f"{p.name} {i}", f"{i}{p.email}") for p in people] * (1 + i % 3)}
+        if i == 3:
+            kw["is_cancelled"] = True
+        if i == 4:
+            kw["declined"] = True
+        if i == 24:
+            kw["is_all_day"] = True
+        out.append(make_event(title, start=base + timedelta(minutes=30 * i), minutes=45 if i != 24 else 24 * 60, **kw))
     return out
 
 

@@ -211,7 +211,7 @@ function heroIdle() {
     <div class="hero-top"><div class="grow">
       <div class="eyebrow">${eyebrow}</div>
       <h2 id="h-now">${picked.subject}</h2>
-      <div class="when">${I("clock", "ico-sm")}<span class="num">${start ? whenText(picked.start) : ""}${end ? `–${hm(end)}` : ""}</span>${picked.online ? h`<span aria-hidden="true">·</span>${I("video", "ico-sm")}<span>Online-Besprechung</span>` : ""}${picked.note ? h`<span class="chip">${picked.note}</span>` : ""}</div>
+      <div class="when">${I("clock", "ico-sm")}<span class="num">${picked.all_day ? "ganztägig" : `${start ? whenText(picked.start) : ""}${end ? `–${hm(end)}` : ""}`}</span>${picked.online ? h`<span aria-hidden="true">·</span>${I("video", "ico-sm")}<span>Online-Besprechung</span>` : ""}${picked.note ? h`<span class="chip">${picked.note}</span>` : ""}</div>
     </div>${eventMenu(events)}</div>
     ${picked.people && picked.people.length ? h`<div><div class="caption muted mb-2">Teilnehmende · ${picked.people.length} Personen</div>
       <div class="people">${picked.people.slice(0, 12).map(n => h`<span class="person">${avatar(n)}<span class="ellipsis">${n}</span></span>`)}${picked.people.length > 12 ? h`<span class="chip">+${picked.people.length - 12}</span>` : ""}</div></div>` : ""}
@@ -223,12 +223,61 @@ function startNote() {
   return S.consentMode === "confirm" ? "Vor dem Start wird die Einwilligung aller Teilnehmenden ausdrücklich bestätigt."
     : "Vor dem Start kommt eine Frage mit dem Hinweis auf die Zustimmung aller Teilnehmenden.";
 }
+/* event picker: a popover list (not a native select: WebView2 cannot wrap its popup and clips it to the
+   window). Two lines per event, all events of the day, scrollable, keyboard and type-to-filter. */
+const EV_FILTER_MIN = 8;
+function evTimes(e, withDate = false) {
+  const s = parseDate(e.start), en = parseDate(e.end);
+  if (e.all_day) return "ganztägig";
+  return `${s && withDate ? `${p2(s.getDate())}.${p2(s.getMonth() + 1)}. ` : ""}${s ? hm(s) : ""}–${en ? hm(en) : ""}`;
+}
+function evDetails(e, names = 0) {
+  const parts = [];
+  if (e.organizer) parts.push(`Organisation: ${e.organizer}`);
+  const n = e.people.length;
+  parts.push(`${n} Teilnehmende${names && n ? `: ${e.people.slice(0, names).join(", ")}${n > names ? ` und ${n - names} weitere` : ""}` : ""}`);
+  if (e.online) parts.push("Online-Besprechung");
+  if (e.past) parts.push("vorbei");
+  return parts.join(" · ");
+}
+const evSearch = e => [evTimes(e, true), e.subject, e.organizer, e.note, ...(e.people || [])].join(" ").toLowerCase();
+function evOption(e, selected, attrs) {
+  return h`<li role="option" class="evo ${e.past ? "past" : ""}" tabindex="-1" aria-selected="${selected ? "true" : "false"}" data-q="${evSearch(e)}" ${attrs}
+      title="${evTimes(e, true)} · ${e.subject}${e.note ? ` (${e.note})` : ""}">
+    <span class="evo-ic" aria-hidden="true">${I(e.online ? "video" : "calendar", "ico-sm")}</span>
+    <span class="evo-l1"><b class="num">${evTimes(e)}</b> <span class="evo-s">${e.subject}</span></span>
+    <span class="evo-l2">${e.note && !(e.all_day && e.note === "ganztägig") ? h`<span class="chip">${e.note}</span>` : ""}<span>${evDetails(e)}</span></span></li>`;
+}
 function eventMenu(events) {
   const open = S.menu === "events";
-  return h`<div class="menu-wrap"><button class="btn btn-subtle" data-act="menu" data-menu="events" aria-haspopup="menu" aria-expanded="${open}">Anderer Termin ${I("down", "ico-sm")}</button>
-    ${open ? h`<div class="menu" role="menu"><div class="menu-label">Termine heute</div>
-      ${events.slice(0, 12).map(e => { const s = parseDate(e.start), en = parseDate(e.end); return h`<button role="menuitem" data-act="pick" ${data({ i: e.index })}>${I(e.online ? "video" : "calendar")}<span class="ellipsis"><b>${e.all_day ? "ganztägig" : `${s ? hm(s) : ""}–${en ? hm(en) : ""}`}</b> ${e.subject}${e.past ? " (vorbei)" : ""}</span></button>`; })}
-      <div class="sep"></div><button role="menuitem" data-act="start" data-choice="manual">${I("pencil")}<span>Ohne Termin – Titel selbst eingeben</span></button></div>` : ""}</div>`;
+  const cur = S.calPick;
+  return h`<div class="menu-wrap"><button class="btn btn-subtle" id="ev-btn" data-act="menu" data-menu="events" aria-haspopup="listbox" aria-expanded="${open}">Anderer Termin ${I("down", "ico-sm")}</button>
+    ${open ? h`<div class="menu evpop" id="ev-pop" role="dialog" aria-label="Termin wählen">
+      <div class="evpop-head"><span class="menu-label">Termine heute · ${events.length}</span>
+        ${events.length >= EV_FILTER_MIN ? h`<input class="input" id="ev-q" type="search" autocomplete="off" placeholder="Tippen zum Filtern …" aria-label="Termine filtern" aria-controls="ev-list">` : ""}</div>
+      <ul class="ev-scroll" id="ev-list" role="listbox" aria-label="Termine heute">
+        ${events.map(e => evOption(e, cur === e.index, raw(`data-act="pick" data-i="${Number(e.index)}"`)))}
+        <li class="evo-empty" role="presentation" hidden>Kein Termin passt.</li>
+      </ul>
+      <div class="sep"></div><button role="menuitem" class="evpop-manual" data-act="start" data-choice="manual">${I("pencil")}<span>Ohne Termin – Titel selbst eingeben</span></button></div>` : ""}</div>`;
+}
+/* fixed position inside the window: right-aligned to the button, at most 560 px wide, below or above */
+function placeEvPop() {
+  const pop = $("#ev-pop"), b = $("#ev-btn"); if (!pop || !b) return;
+  const r = b.getBoundingClientRect(), m = 12;
+  const width = Math.min(560, innerWidth - 2 * m);
+  const left = Math.max(m, Math.min(r.right - width, innerWidth - m - width));
+  const below = innerHeight - r.bottom - m - 4, above = r.top - m - 4;
+  pop.style.position = "fixed"; pop.style.width = `${width}px`; pop.style.left = `${left}px`; pop.style.right = "auto";
+  if (below >= 280 || below >= above) { pop.style.top = `${r.bottom + 4}px`; pop.style.bottom = "auto"; pop.style.maxHeight = `${below}px`; }
+  else { pop.style.top = "auto"; pop.style.bottom = `${innerHeight - r.top + 4}px`; pop.style.maxHeight = `${above}px`; }
+}
+/* type-to-filter without re-rendering (the focus stays in the field) */
+function filterOptions(list, q) {
+  if (!list) return;
+  q = q.trim().toLowerCase(); let n = 0;
+  for (const o of $$(".evo, .rcard[data-q]", list)) { const hit = !q || (o.dataset.q || "").includes(q); o.hidden = !hit; if (hit) n += 1; }
+  const empty = $(".evo-empty", list); if (empty) empty.hidden = n > 0;
 }
 function meterRow(icon, label, key, lv) {
   const pct = Math.round(Math.max(0, Math.min(1, lv || 0)) * 100);
@@ -493,7 +542,16 @@ function screenSetup() {
     <section class="card"><ul class="checklist">${C.items.map(i => h`<li class="ck"><span class="st ${CK_CLS[i.state] || "opt"}" aria-label="${CK_LABEL[i.state] || i.state}">${I(CK_ICON[i.state] || "info")}</span>
       <div class="ct">${i.title}${i.required ? "" : h` <span class="chip">optional</span>`}</div>
       <div class="btn-row">${i.actions.map((a, n) => btn(a.label, { cls: `btn-sm ${n === 0 && i.state !== "ok" ? "btn-primary" : ""}`, act: "setup", attrs: data({ key: a.key }) }))}</div>
-      <p class="cd pre">${i.detail}${i.key === "whisper" && S.downloads ? `\n${S.downloads}` : ""}</p></li>`)}</ul></section>`}</div>`;
+      <p class="cd pre">${i.detail}${i.key === "whisper" && S.downloads ? `\n${S.downloads}` : ""}</p></li>`)}</ul></section>`}
+    ${diagCard()}</div>`;
+}
+function diagCard() {
+  const d = S.diag;
+  return h`<section class="card mt-4 diag" aria-labelledby="diag-t"><div class="card-head"><h2 id="diag-t" class="grow">Audio-Diagnose</h2>
+      ${btn(d ? "Aktualisieren" : "Anzeigen", { cls: "btn-sm", icon: "refresh", act: "diag", attrs: data({ live: "0" }) })}
+      ${btn("Geräte und Sitzungen auflisten", { cls: "btn-sm", act: "diag", attrs: data({ live: "1" }) })}</div>
+    <div class="card-body"><p class="help">Was CallRecorder gerade an Audiogeräten hält und abfragt, welche Arbeitsprozesse laufen – und auf Wunsch eine nur lesende Liste aller Audiogeräte mit ihren Sitzungen (eigene Prozesse markiert).</p>
+    ${d ? h`<pre class="diag-out" tabindex="0" aria-label="Diagnose">${(d.lines || []).join("\n")}${d.listing ? "\n\n" + d.listing.join("\n") : ""}</pre>` : ""}</div></section>`;
 }
 
 /* =====================================================================
@@ -760,8 +818,12 @@ DLG.handoff = d => {
 };
 DLG.event = d => {
   const x = d.data, L = d.local; if (L.i === undefined) { L.i = 0; L.take = true; }
-  return modal(d, h`<h2 id="dlg-t">Termin zuordnen – ${x.title}</h2><p class="muted">Alle Termine des Aufnahmetags${x.when ? ` (${x.when})` : ""}, der zur Aufnahmezeit passende zuerst. Nur die Teilnehmenden des gewählten Termins werden bei der Sprechererkennung automatisch zugeordnet.</p>`,
-    h`<div class="event-list" role="radiogroup" aria-label="Termine">${x.events.map((e, i) => { const s = parseDate(e.start), en = parseDate(e.end); return h`<label class="rcard"><input type="radio" name="ev" value="${i}" data-ev="${i}" ${L.i === i ? raw("checked") : ""}><span class="rt">${e.all_day ? "ganztägig" : `${s ? `${p2(s.getDate())}.${p2(s.getMonth() + 1)}. ${hm(s)}` : ""}–${en ? hm(en) : ""}`} · ${e.subject}${e.online ? " · online" : ""}</span><span>${e.note ? h`<span class="chip">${e.note}</span>` : ""}</span><span class="rd">Organisation: ${e.organizer || "–"} · ${e.people.length} Teilnehmende${e.people.length ? `: ${e.people.slice(0, 5).join(", ")}${e.people.length > 5 ? ` und ${e.people.length - 5} weitere` : ""}` : ""}</span></label>`; })}</div>
+  return modal(d, h`<h2 id="dlg-t">Termin zuordnen – ${x.title}</h2><p class="muted">Alle ${x.events.length} Termine des Aufnahmetags${x.when ? ` (${x.when})` : ""}, der zur Aufnahmezeit passende zuerst. Nur die Teilnehmenden des gewählten Termins werden bei der Sprechererkennung automatisch zugeordnet.</p>`,
+    h`${x.events.length >= EV_FILTER_MIN ? h`<input class="input evd-q" id="evd-q" type="search" autocomplete="off" placeholder="Tippen zum Filtern …" aria-label="Termine filtern" aria-controls="evd-list">` : ""}
+    <div class="event-list" id="evd-list" role="radiogroup" aria-label="Termine">${x.events.map((e, i) => h`<label class="rcard evc" data-q="${evSearch(e)}" title="${evTimes(e, true)} · ${e.subject}"><input type="radio" name="ev" value="${i}" data-ev="${i}" ${L.i === i ? raw("checked") : ""}>
+      <span class="rt evo-l1"><b class="num">${evTimes(e, true)}</b> <span class="evo-s">${e.subject}</span></span><span>${e.note && !(e.all_day && e.note === "ganztägig") ? h`<span class="chip">${e.note}</span>` : ""}</span>
+      <span class="rd">${evDetails(e, 5)}</span></label>`)}
+      <p class="evo-empty muted" hidden>Kein Termin passt.</p></div>
     <label class="check mt-4"><input type="checkbox" id="ev-take" ${L.take ? raw("checked") : ""}><span class="t">Betreff als Titel übernehmen</span></label>`,
     h`${btn("Abbrechen", { act: "dlg-cancel" })}${btn("Zuordnen", { cls: "btn-primary", act: "ev-ok" })}`);
 };
@@ -839,7 +901,7 @@ function renderMain() {
   $("#mainwrap").classList.toggle("lib-mode", libMode);
   const fn = { home: screenHome, library: screenLibrary, setup: screenSetup, settings: screenSettings, prompts: screenPrompts }[S.route] || screenHome;
   // keep scroll positions of the panes across live updates
-  const keep = { main: main.scrollTop, list: ($(".lib-scroll") || {}).scrollTop, det: ($(".lib-detail") || {}).scrollTop };
+  const keep = { main: main.scrollTop, list: ($(".lib-scroll") || {}).scrollTop, det: ($(".lib-detail") || {}).scrollTop, ev: ($("#ev-list") || {}).scrollTop, evq: ($("#ev-q") || {}).value };
   const focusId = document.activeElement && document.activeElement.id;
   const sel = document.activeElement && (document.activeElement.selectionStart ?? null);
   main.innerHTML = String(fn());
@@ -847,6 +909,9 @@ function renderMain() {
   main.scrollTop = keep.main;
   if ($(".lib-scroll") && keep.list) $(".lib-scroll").scrollTop = keep.list;
   if ($(".lib-detail") && keep.det) $(".lib-detail").scrollTop = keep.det;
+  placeEvPop();
+  if ($("#ev-q") && keep.evq) { $("#ev-q").value = keep.evq; filterOptions($("#ev-list"), keep.evq); }
+  if ($("#ev-list") && keep.ev) $("#ev-list").scrollTop = keep.ev;
   if (focusId && $(`#${CSS.escape(focusId)}`)) { const el = $(`#${CSS.escape(focusId)}`); el.focus(); if (sel !== null && el.setSelectionRange) try { el.setSelectionRange(sel, sel); } catch (e) { /* not a text field */ } }
   observeMore();
 }
@@ -1004,7 +1069,11 @@ A.stop = () => act("stop_recording");
 A.stopnow = () => act("autostop", "stop");
 A.keep = () => act("autostop", "keep");
 A["as-dismiss"] = () => act("autostop", "dismiss");
-A.menu = el => { S.menu = S.menu === el.dataset.menu ? "" : el.dataset.menu; renderMain(); const m = $(".menu [role=menuitem]:not([disabled])"); if (m) m.focus(); };
+A.menu = el => {
+  S.menu = S.menu === el.dataset.menu ? "" : el.dataset.menu; renderMain();
+  if (S.menu === "events") { const f = $("#ev-q") || $("#ev-list [aria-selected=true]") || $("#ev-list .evo"); if (f) f.focus(); return; }
+  const m = $(".menu [role=menuitem]:not([disabled])"); if (m) m.focus();
+};
 A.pick = el => { S.menu = ""; S.calPick = Number(el.dataset.i); renderMain(); };
 A["refresh-cal"] = async () => { const r = await act("get_calendar", true); if (r && !r.error) { S.calendar = r; renderMain(); } };
 A.open = el => { S.route = "library"; S.selected = ""; go("library").then(() => select(el.dataset.id)); };
@@ -1076,6 +1145,13 @@ A.setup = async el => {
   const r = await act("setup_action", el.dataset.key);
   if (r && r.navigate) go(r.navigate, { page: r.page });
   else if (el.dataset.key === "recheck") { S.checksBusy = "Einrichtung wird geprüft …"; renderMain(); }
+  else if (el.dataset.key === "check_devices") { if (r && r.error) showError(r.error); else { S.checksBusy = "Audiogeräte werden vollständig geprüft …"; renderMain(); } }
+};
+A.diag = async el => {
+  const live = el.dataset.live === "1";
+  S.diag = { ...(S.diag || {}), lines: [live ? "Geräte und Sitzungen werden gelesen …" : "Wird geladen …"], listing: null }; renderMain();
+  const r = await act("audio_diagnostics", live);
+  S.diag = r && !r.error ? r : { lines: [(r && r.error) || "Diagnose nicht verfügbar."] }; renderMain();
 };
 A.setpage = el => { S.setPage = el.dataset.page; renderMain(); $("#main").scrollTop = 0; loadSettings(); };
 A["pick-folder"] = async el => { const r = await act("pick_folder"); if (r && r.path) { S.patch[el.dataset.field] = r.path; renderMain(); } };
@@ -1306,6 +1382,8 @@ document.addEventListener("input", e => {
     S.query = t.value; clearTimeout(qTimer);
     qTimer = setTimeout(() => { if (S.route !== "library") go("library", { noFocus: true }).then(() => { const q = $("#q"); if (q) { q.focus(); q.setSelectionRange(q.value.length, q.value.length); } }); else loadList(); }, 180);
   }
+  if (t.id === "ev-q") { filterOptions($("#ev-list"), t.value); return; }
+  if (t.id === "evd-q") { filterOptions($("#evd-list"), t.value); return; }
   if (t.dataset.other) { const d = topDialog(); d.local.sel[t.dataset.other] = t.value.trim(); $$(`input[data-sel="${CSS.escape(t.dataset.other)}"]`).forEach(r => { r.checked = false; }); }
   if (t.dataset.field && t.tagName !== "SELECT" && t.type !== "checkbox" && t.type !== "radio") {
     const field = S.settings && S.settings.pages.flatMap(p => p.fields).find(x => x.id === t.dataset.field);
@@ -1314,12 +1392,29 @@ document.addEventListener("input", e => {
   }
 });
 
+/* the event popover: arrows/Home/End move, Enter picks, typing filters */
+function evPopKey(e, pop) {
+  const opts = $$(".evo:not([hidden])", pop), i = opts.indexOf(document.activeElement), q = $("#ev-q");
+  const move = n => { const o = opts[Math.max(0, Math.min(opts.length - 1, n))]; if (o) { o.focus(); o.scrollIntoView({ block: "nearest" }); } };
+  if (e.key === "ArrowDown") { e.preventDefault(); move(i + 1); return true; }
+  if (e.key === "ArrowUp") { e.preventDefault(); if (i <= 0 && q) q.focus(); else move(i - 1); return true; }
+  if (e.key === "Home" && i >= 0) { e.preventDefault(); move(0); return true; }
+  if (e.key === "End" && i >= 0) { e.preventDefault(); move(opts.length - 1); return true; }
+  if (e.key === "PageDown" || e.key === "PageUp") { e.preventDefault(); move((i < 0 ? 0 : i) + (e.key === "PageDown" ? 8 : -8)); return true; }
+  if (e.key === "Enter") {
+    const o = i >= 0 ? opts[i] : (e.target === q ? opts[0] : null);
+    if (o) { e.preventDefault(); o.click(); return true; }
+    return false;
+  }
+  if (q && i >= 0 && e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) { q.focus(); return false; }  // the key goes into the filter
+  return false;
+}
 /* keyboard: Esc, focus trap, Ctrl+F, arrows in list/menus, Delete */
 document.addEventListener("keydown", e => {
   const d = topDialog();
   if (e.key === "Escape") {
     if (d) { e.preventDefault(); cancelDialog(d); return; }
-    if (S.menu) { S.menu = ""; renderMain(); return; }
+    if (S.menu) { const wasEv = S.menu === "events"; S.menu = ""; renderMain(); if (wasEv && $("#ev-btn")) $("#ev-btn").focus(); return; }
     if (e.target.id === "q" && S.query) { S.query = ""; loadList(); return; }
   }
   if (d && e.key === "Tab") {
@@ -1333,6 +1428,8 @@ document.addEventListener("keydown", e => {
   if (d) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") { e.preventDefault(); const go2 = () => { const q = $("#q"); if (q) { q.focus(); q.select(); } }; if (S.route !== "library") go("library", { noFocus: true }).then(go2); else go2(); return; }
   if (e.key === "F5") { e.preventDefault(); S.calendar = null; S.checks = null; load(S.route); return; }
+  const pop = e.target.closest && e.target.closest("#ev-pop");
+  if (pop && evPopKey(e, pop)) return;
   const inMenu = e.target.closest && e.target.closest(".menu");
   if (inMenu && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
     e.preventDefault(); const items = $$("[role=menuitem]:not([disabled])", inMenu); const i = items.indexOf(document.activeElement);
@@ -1378,3 +1475,5 @@ applyTheme();
 render();
 window.addEventListener("pywebviewready", () => { if (window.pywebview) window.pywebview.__ready = true; boot(); });
 if (api()) boot();
+
+window.addEventListener("resize", placeEvPop);

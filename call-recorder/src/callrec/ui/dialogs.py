@@ -883,7 +883,6 @@ def ask_event_for_recording(root: tk.Misc, rec: Recording, events: list[Any]) ->
     win = tk.Toplevel(root)
     win.title(f"Termin zuordnen – {rec.title()}")
     result: dict[str, tuple[Any, bool] | None] = {"v": None}
-    from callrec.calendar.selection import demotion
 
     start = rec.started_at()
     when = f" am {start:%d.%m.%Y} ({start:%H:%M} Uhr)" if start else ""
@@ -891,18 +890,16 @@ def ask_event_for_recording(root: tk.Misc, rec: Recording, events: list[Any]) ->
               "ganztägige Einträge und Blocker stehen am Ende. Nur die Teilnehmenden des gewählten Termins werden "
               "bei der Sprechererkennung automatisch zugeordnet.",
               wraplength=560).grid(row=0, column=0, columnspan=2, sticky="w", **PAD)
+    from callrec.ui.eventpicker import EventList, event_lines
+
     choice = tk.IntVar(value=0)
-    box = ttk.Frame(win)
-    box.grid(row=1, column=0, columnspan=2, sticky="we", **PAD)
-    for i, ev in enumerate(events):
-        parts = ev.participants()
-        people = ", ".join(p.display for p in parts[:5]) + (f" und {len(parts) - 5} weitere" if len(parts) > 5 else "")
-        org = ev.organizer.display if ev.organizer else "–"
-        why = demotion(ev)
-        times = "ganztägig" if ev.is_all_day else f"{ev.start.astimezone():%d.%m. %H:%M}–{ev.end.astimezone():%H:%M}"
-        text = (f"{times}  {ev.subject}" + (" – Teams" if ev.is_online else "") + (f"  [{why}]" if why else "")
-                + f"\n    Organisation: {org}; {len(parts)} Teilnehmende" + (f": {people}" if people else ""))
-        ttk.Radiobutton(box, text=text, value=i, variable=choice).pack(anchor="w", pady=2)
+    # two lines per event, wrapped (never cut off), all events of the day, scrollable, filter with many
+    items = [event_lines(ev, with_date=True, names=5) for ev in events]
+    lst = EventList(win, items, 0, lambda i: choice.set(i), width=600, height=min(420, 64 * max(1, len(items))))
+    lst.grid(row=1, column=0, columnspan=2, sticky="nsew", **PAD)
+    win.rowconfigure(1, weight=1)
+    win.columnconfigure(0, weight=1)
+    win.after(50, lst.focus_target.focus_set)
     take = tk.BooleanVar(value=True)
     ttk.Checkbutton(win, text="Betreff als Titel übernehmen", variable=take).grid(row=2, column=0, sticky="w", **PAD)
     bar = ttk.Frame(win)

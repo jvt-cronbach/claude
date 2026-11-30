@@ -232,9 +232,19 @@ class ConsentConfig:
 
 @dataclass
 class DetectionConfig:
+    """Reminder "Call erkannt – aufnehmen?" (never a start).
+
+    ``mode``: "audio" = ask Windows for Teams' microphone session, but only on the endpoint a call
+    uses (the Windows default device for communications, plus endpoints Teams was seen on during a
+    recording) and only while a Teams process runs; "calendar_only" = no audio API at all in idle,
+    reminders only from online meetings in the calendar; "off" = no reminder. ``enabled = false``
+    is the same as "off"."""
+
     enabled: bool = True
+    mode: str = "audio"  # audio | calendar_only | off
     teams_processes: list[str] = field(default_factory=lambda: ["ms-teams.exe", "teams.exe"])
-    poll_interval_s: float = 3.0
+    poll_interval_s: float = 15.0  # session probe while Teams runs (one endpoint)
+    idle_interval_s: float = 60.0  # process check while no Teams process runs (no audio API)
     calendar_reminder: bool = True
     cooldown_minutes: int = 10
 
@@ -462,6 +472,12 @@ class Config:
             raise ConfigError("autostop.countdown_s muss zwischen 10 und 600 Sekunden liegen")
         if not -90.0 <= a.silence_dbfs <= -10.0:
             raise ConfigError("autostop.silence_dbfs muss zwischen -90 und -10 liegen")
+        d = self.detection
+        if d.mode not in DETECTION_MODES:
+            raise ConfigError("detection.mode muss 'audio', 'calendar_only' oder 'off' sein")
+        if not 5.0 <= d.poll_interval_s <= 600.0 or not d.poll_interval_s <= d.idle_interval_s <= 3600.0:
+            raise ConfigError("detection.poll_interval_s muss zwischen 5 und 600 s liegen, idle_interval_s zwischen "
+                              "poll_interval_s und 3600 s")
         if a.session_gone_s < 3 or a.session_gone_max_s < a.session_gone_s:
             raise ConfigError("autostop.session_gone_s muss >= 3 und session_gone_max_s >= session_gone_s sein")
         if a.silence_minutes < 0.5 or a.silence_after_event_end_s < 10:
@@ -480,6 +496,7 @@ _LANG_RE = re.compile(r"[a-z]{2,3}")
 TIMESTAMP_FORMATS = ("hh:mm:ss", "mm:ss", "none")
 MATCH_SCOPES = ("participants", "all_profiles")
 AFTER_RECORDING_MODES = ("ask", "full")
+DETECTION_MODES = ("audio", "calendar_only", "off")
 SUMMARY_PROVIDERS = ("ollama", "openai", "anthropic")
 CLOUD_PROVIDERS = ("anthropic",)  # providers that send the transcript to a third party by design
 ANTHROPIC_EFFORTS = ("low", "medium", "high", "xhigh", "max", "")
@@ -887,6 +904,11 @@ def load_config(path: Path | None = None, preset: str | None = None) -> Config:
                 speakers_migrated = migrate_speaker_defaults_file(path)
             except (OSError, ValueError):
                 log.warning("config.toml: Sprechererkennung nicht auf die Werte von 0.4.1 umgestellt", exc_info=True)
+        de = data.get("detection")
+        if isinstance(de, dict) and "mode" not in de and de.get("poll_interval_s") == 3.0:
+            # 3.0 was the template default up to 0.4.1 (written into every config.toml), not a choice
+            de["poll_interval_s"] = DetectionConfig.poll_interval_s
+            log.info("detection.poll_interval_s = 3 (alter Standardwert) -> %s", DetectionConfig.poll_interval_s)
         consent_migrated = False
         if "consent" not in data:
             try:
@@ -1135,10 +1157,17 @@ include_participant_emails = false
 
 [detection]
 enabled = true
+# audio = Teams-Mikrofonsitzung abfragen - nur das Windows-Kommunikationsgerät (und Geräte, auf denen
+#         Teams bei einer Aufnahme gesehen wurde) und nur, solange ein Teams-Prozess läuft
+# calendar_only = im Leerlauf keinerlei Audio-Abfrage, Erinnerung nur bei Online-Terminen im Kalender
+# off = keine Erinnerung
+mode = "audio"
 # Prozessnamen der Anruf-App (Erinnerung beim Start und Erkennung des Gesprächsendes). Auch
 # Hilfsprozesse, die von einem dieser Prozesse gestartet wurden (z.B. msedgewebview2.exe), zählen.
 teams_processes = ["ms-teams.exe", "teams.exe"]
-poll_interval_s = 3.0
+# Abfrage alle ... s, solange Teams läuft; ohne Teams-Prozess nur eine Prozessprüfung alle idle_interval_s
+poll_interval_s = 15.0
+idle_interval_s = 60.0
 calendar_reminder = true
 cooldown_minutes = 10
 

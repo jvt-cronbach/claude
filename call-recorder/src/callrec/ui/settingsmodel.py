@@ -125,8 +125,18 @@ PAGES: tuple[Page, ...] = (
         Field("autostop", "snooze_minutes", "„Weiter aufnehmen“: keine Nachfrage für (min)"),
         Field("autostop", "max_duration_minutes", "Sicherheitsnetz – Höchstdauer (min, 0 = aus)"),
         Field("detection", "teams_processes", "Programmnamen der Anruf-App", "Mehrere durch Komma getrennt.", "list"),
-        Field("detection", "enabled", "Laufenden Call erkennen und nachfragen", "Fragt nur – startet nie selbst."),
+        Field("detection", "enabled", "Laufenden Call erkennen und nachfragen", "Fragt nur – startet nie selbst. "
+              "Gilt sofort nach dem Speichern."),
+        Field("detection", "mode", "Wie ein Call erkannt wird", "Im Leerlauf fragt CallRecorder nie das eingebaute "
+              "Mikrofon ab. „Audio“ prüft nur das Windows-Kommunikationsgerät (z. B. das Headset) und nur, solange "
+              "Teams läuft. Ist Teams auf ein anderes Mikrofon eingestellt, wird es erst erkannt, nachdem Teams dort "
+              "einmal während einer Aufnahme gesehen wurde.", "radio",
+              _c(("audio", "Audio – Teams-Mikrofonsitzung am Kommunikationsgerät (empfohlen)"),
+                 ("calendar_only", "Nur Kalender – keine Audio-Abfrage, Erinnerung nur bei Online-Terminen"),
+                 ("off", "Aus – keine Erinnerung"))),
         Field("detection", "calendar_reminder", "Bei Terminbeginn nachfragen"),
+        Field("detection", "poll_interval_s", "Abfrage alle (s), solange Teams läuft", "Ohne laufendes Teams wird "
+              "nur alle idle_interval_s Sekunden nachgesehen, ob Teams gestartet wurde – ohne Audio-Abfrage.", adv=True),
         Field("autostop", "session_gone_s", "Anruf-App weg und Gegenseite still seit (s)", adv=True),
         Field("autostop", "session_gone_max_s", "Anruf-App weg seit (s), auch wenn etwas abgespielt wird", adv=True),
         Field("autostop", "silence_minutes", "Beide Spuren still seit (min)", adv=True),

@@ -60,6 +60,10 @@ class Events:
     def attach(self, name: str, window: Any) -> None:
         self._targets[name] = window
 
+    def detach(self, name: str) -> None:
+        self._targets.pop(name, None)
+        self.set_ready(name, False)
+
     def set_ready(self, name: str, ready: bool = True) -> None:
         with self._lock:
             (self._ready.add if ready else self._ready.discard)(name)
@@ -307,23 +311,96 @@ def suggestion_text(s: Suggestion) -> str:
 class WebWindows:
     """The pywebview windows (main, indicator, toast) and how they are shown without taking focus.
 
+    The two companion windows are created lazily (``factory(name)``) on first use - each WebView2
+    window costs renderer processes - pre-created when a call is suspected (:meth:`precreate`) and
+    disposed again after ``DISPOSE_AFTER_S`` unused (:meth:`dispose_idle`). Creating a window after
+    ``webview.start`` takes the same path in pywebview 6.2.1 as the companion windows created at
+    the start did (``guilib.create_window`` -> ``Invoke`` on the GUI thread, ``hidden``: shown with
+    opacity 0 and hidden again, ``focus=False``: WS_EX_NOACTIVATE set in the form's constructor before
+    that show); as a safety net the foreground window is given back if it changed anyway.
+
     Windows-only details (no-activate show, topmost) go through user32; elsewhere the plain
     pywebview calls are used."""
 
     INDICATOR_SIZE = (380, 64)
     INDICATOR_COUNTDOWN_H = 156
     TOAST_SIZE = (400, 252)
+    DISPOSE_AFTER_S = 120.0
 
-    def __init__(self, main: Any, indicator: Any = None, toast: Any = None) -> None:
+    def __init__(self, main: Any, indicator: Any = None, toast: Any = None,
+                 factory: Callable[[str], Any] | None = None, emit: Callable[..., None] | None = None,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self.main = main
         self.indicator = indicator
         self.toast = toast
+        self.factory = factory
+        self.emit = emit or (lambda *a, **k: None)
+        self.clock = clock
         self.main_visible = False
         self.quitting = False
         self.indicator_shown = False
-        self.toast_ok = toast is not None
+        self.toast_shown = False
+        self.toast_ok = toast is not None or factory is not None
         self._lock = threading.Lock()
+        self._create_lock = threading.Lock()
+        self._last_used: dict[str, float] = {}
+        self._disposing: set[str] = set()
+        self.created = {"indicator": 0, "toast": 0}
+        self.disposed = {"indicator": 0, "toast": 0}
         self.on_show: Callable[[], None] = lambda: None
+        self.on_disposed: Callable[[str], None] = lambda name: None
+
+    # -- lazy companion windows ------------------------------------------------
+    def ensure(self, name: str) -> Any:
+        """The companion window ``name`` ("indicator" | "toast"), created now if needed."""
+        with self._create_lock:
+            win = getattr(self, name)
+            if win is None and self.factory is not None and not self.quitting:
+                before = _foreground_window()
+                try:
+                    win = self.factory(name)
+                except Exception:
+                    log.exception("Fenster %s nicht erstellbar", name)
+                    win = None
+                _restore_foreground(before)
+                if win is not None:
+                    setattr(self, name, win)
+                    self.created[name] += 1
+            self._last_used[name] = self.clock()
+            return win
+
+    def precreate(self) -> None:
+        """A call is probably starting: create the prompt and the indicator now (first show is quick)."""
+        for name in ("toast", "indicator"):
+            self.ensure(name)
+
+    def allow_close(self, name: str) -> bool:
+        return self.quitting or name in self._disposing
+
+    def dispose_idle(self, now: float | None = None) -> list[str]:
+        """Destroy companion windows that were not used for ``DISPOSE_AFTER_S`` (frees their WebView2
+        renderer). Never one that is shown."""
+        if self.factory is None or self.quitting:
+            return []
+        now = self.clock() if now is None else now
+        done = []
+        for name, shown in (("toast", self.toast_shown), ("indicator", self.indicator_shown)):
+            win = getattr(self, name)
+            if win is None or shown or now - self._last_used.get(name, now) < self.DISPOSE_AFTER_S:
+                continue
+            with self._create_lock:
+                self._disposing.add(name)
+                setattr(self, name, None)
+                try:
+                    win.destroy()
+                except Exception:
+                    log.debug("Fenster %s nicht zerstörbar", name, exc_info=True)
+                finally:
+                    self._disposing.discard(name)
+                self.disposed[name] += 1
+            self.on_disposed(name)
+            done.append(name)
+        return done
 
     # -- main ----------------------------------------------------------------
     def show_main(self, activate: bool = True) -> None:
@@ -349,8 +426,10 @@ class WebWindows:
 
     # -- indicator -----------------------------------------------------------
     def set_indicator(self, on: bool, countdown: bool = False) -> None:
-        win = self.indicator
-        if win is None or self.quitting:
+        if self.quitting:
+            return
+        win = self.ensure("indicator") if on else self.indicator
+        if win is None:
             return
         with self._lock:
             try:
@@ -362,17 +441,20 @@ class WebWindows:
                     if not self.indicator_shown:
                         x, y = corner(w, h, "top-right")
                         win.move(x, y)
+                        self.emit("visible", {"on": True}, target="indicator")
                     _show_no_activate(win, topmost=True)
                     self.indicator_shown = True
                 elif self.indicator_shown:
                     win.hide()
                     self.indicator_shown = False
+                    self._last_used["indicator"] = self.clock()
+                    self.emit("visible", {"on": False}, target="indicator")  # the page stops polling
             except Exception:
                 log.debug("Aufnahme-Anzeige nicht umschaltbar", exc_info=True)
 
     # -- toast ---------------------------------------------------------------
     def show_toast(self, data: dict[str, Any]) -> None:
-        win = self.toast
+        win = self.ensure("toast")
         if win is None:
             return
         try:
@@ -380,6 +462,7 @@ class WebWindows:
             x, y = corner(w, h, "bottom-right")
             win.move(x, y)
             _show_no_activate(win, topmost=True)
+            self.toast_shown = True
         except Exception:
             log.debug("„Call erkannt“ nicht anzeigbar", exc_info=True)
 
@@ -389,6 +472,8 @@ class WebWindows:
                 self.toast.hide()
             except Exception:
                 log.debug("Toast nicht versteckbar", exc_info=True)
+        self.toast_shown = False
+        self._last_used["toast"] = self.clock()
 
     def destroy_all(self) -> None:
         self.quitting = True
@@ -398,6 +483,29 @@ class WebWindows:
                     w.destroy()
                 except Exception:
                     log.debug("Fenster nicht zerstörbar", exc_info=True)
+
+
+def _foreground_window() -> int:
+    if sys.platform != "win32":
+        return 0
+    try:
+        return int(_user32().GetForegroundWindow() or 0)
+    except Exception:
+        return 0
+
+
+def _restore_foreground(before: int) -> None:
+    """Safety net after creating a companion window: give the focus back (Teams keeps it)."""
+    if sys.platform != "win32" or not before:
+        return
+    try:
+        u = _user32()
+        now = int(u.GetForegroundWindow() or 0)
+        if now and now != before:
+            log.info("Fokus nach dem Erstellen eines Begleitfensters zurückgegeben")
+            u.SetForegroundWindow(before)
+    except Exception:
+        log.debug("Vordergrundfenster nicht wiederherstellbar", exc_info=True)
 
 
 def corner(w: int, h: int, where: str) -> tuple[int, int]:
@@ -454,6 +562,9 @@ def _user32() -> Any:
         u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                    ctypes.c_int, ctypes.c_uint]
         u.SetWindowPos.restype = wintypes.BOOL
+        u.GetForegroundWindow.restype = wintypes.HWND
+        u.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u.SetForegroundWindow.restype = wintypes.BOOL
         _USER32 = u
     return _USER32
 

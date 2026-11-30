@@ -39,8 +39,21 @@ def resolve_compute_type(device: str, compute_type: str) -> str:
     return "float16" if device == "cuda" else "int8"
 
 
+def _guard() -> Any:
+    from callrec import children
+
+    return children.GUARD
+
+
 def emit(line: str) -> None:
-    print(line, flush=True)
+    g = _guard()
+    if g is not None:
+        g.writing(True)  # a write that blocks for long = the app no longer reads (WorkerGuard)
+    try:
+        print(line, flush=True)
+    finally:
+        if g is not None:
+            g.writing(False)
 
 
 def download(model: str, download_root: str | None, downloader: Any = None) -> float:
@@ -262,7 +275,7 @@ def emit_safe(line: str) -> None:
     if _EMIT_LOCK is None:
         _EMIT_LOCK = threading.Lock()
     with _EMIT_LOCK:
-        print(line, flush=True)
+        emit(line)
 
 
 def lower_priority() -> None:
@@ -507,6 +520,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     p = build_parser()
     args = p.parse_args(argv)
+    if argv is None:  # a real worker process (not a test calling main): end when the app is gone
+        from callrec.children import worker_guard
+
+        worker_guard()
     if args.download_only:
         from callrec.asr.download import ModelIncomplete
 

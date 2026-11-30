@@ -146,7 +146,11 @@ def run_child(cmd: list[str], log_path: Path, feed: Callable[[str], None],
               control: Callable[[Any], None] | None = None) -> int:
     """Start a worker process (below-normal priority, no console window), stream its stdout lines to
     ``feed`` and its stderr to ``log_path``; registered for ``cancel_running_workers``."""
-    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+    from callrec import children
+
+    role = children.role_for(cmd)
+    env = children.child_env(role, dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1"),
+                             heartbeat=control is not None)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     # utf-8-sig: BOM only when the file is new, so Windows PowerShell 5.1 shows umlauts correctly
     with open(log_path, "a", encoding="utf-8-sig") as errlog:
@@ -166,10 +170,12 @@ def run_child(cmd: list[str], log_path: Path, feed: Callable[[str], None],
         )
         with _ACTIVE_LOCK:
             _ACTIVE.add(proc)
+        children.ACTIVE.add(proc, role, cmd)
         watcher = None
         if control is not None:
             watcher = threading.Thread(target=control, args=(proc,), name="worker-control", daemon=True)
             watcher.start()
+            children.start_heartbeat(proc)  # the worker ends by itself when these stop (WorkerGuard)
         try:
             assert proc.stdout is not None
             for line in proc.stdout:
@@ -182,6 +188,7 @@ def run_child(cmd: list[str], log_path: Path, feed: Callable[[str], None],
         finally:
             with _ACTIVE_LOCK:
                 _ACTIVE.discard(proc)
+            children.ACTIVE.remove(proc)
             if proc.stdin is not None:
                 try:
                     proc.stdin.close()
@@ -404,10 +411,9 @@ class WhisperSubprocessTranscriber:
                     time.sleep(CONTROL_POLL_S)
                     want = lanes_now()
                     if want != sent and proc.stdin is not None:
-                        try:
-                            proc.stdin.write(f"LANES {want}\n")
-                            proc.stdin.flush()
-                        except (OSError, ValueError):
+                        from callrec.children import write_line
+
+                        if not write_line(proc, f"LANES {want}"):
                             return
                         log.info("Transkription: %s", "pausiert (Gespräch läuft)" if want == 0 else f"{want} Spur(en) aktiv")
                         if want == 0:

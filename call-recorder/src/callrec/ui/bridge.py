@@ -447,6 +447,11 @@ class Bridge:
     def setup_action(self, key: str) -> dict[str, Any]:
         return _core(self).setup_action(str(key))
 
+    @safe
+    def audio_diagnostics(self, live: bool = False) -> dict[str, Any]:
+        """What the app holds and probes (and, on request, a read-only listing of the devices and sessions)."""
+        return dict(_core(self).audio_diagnostics(live is True))
+
     # ------------------------------------------------------------------ settings
     @safe
     def get_settings(self) -> dict[str, Any]:
@@ -644,8 +649,11 @@ class CompanionApi:
     @safe
     def ready(self) -> dict[str, Any]:
         _core(self).events.set_ready(_STATE[self]["window"])
+        windows = getattr(_core(self), "windows", None)
         return {"state": Bridge(_core(self)).get_state(), "toast": _core(self).ui.toast_data,
-                "theme": _core(self).cfg.ui.theme}
+                "theme": _core(self).cfg.ui.theme,
+                # a pre-created, hidden indicator must not start polling
+                "visible": bool(getattr(windows, "indicator_shown", True))}
 
     @safe
     def state(self) -> dict[str, Any]:

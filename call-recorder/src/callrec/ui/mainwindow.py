@@ -333,6 +333,9 @@ class MainWindow:
         self.event_var = tk.StringVar(value="")
         self.event_combo = ttk.Combobox(ev, textvariable=self.event_var, state="readonly", values=[MANUAL_EVENT])
         self.event_combo.grid(row=0, column=1, sticky="we", padx=self.px(4))
+        # the combobox's own drop-down is as wide as the field (long titles were cut off): a two-line list
+        for seq in ("<Button-1>", "<Down>", "<Alt-Down>", "<space>", "<Return>", "<F4>"):
+            self.event_combo.bind(seq, self.open_event_picker)
         self.event_btn = ttk.Button(ev, text="Termine aktualisieren", command=lambda: self.refresh_calendar(force=True))
         self.event_btn.grid(row=0, column=2, sticky="e")
         self.view_btn = ttk.Button(ev, text="Mehr …", command=lambda: self.set_compact(not self.compact))
@@ -757,11 +760,57 @@ class MainWindow:
         self.setup_summary_lbl.grid(row=0, column=0, sticky="w")
         ttk.Button(top, text="Erneut prüfen", command=lambda: self.run_checks(force_audio=True)).grid(
             row=0, column=1, sticky="e")
+        ttk.Button(top, text="Audio-Diagnose …", command=self.audio_diagnostics).grid(
+            row=0, column=2, sticky="e", padx=(self.px(4), 0))
         self.setup_rows = ttk.Frame(tab)
         self.setup_rows.grid(row=1, column=0, sticky="nsew", padx=self.px(8))
         self.setup_rows.columnconfigure(1, weight=1)
         tab.bind("<Configure>", lambda e: self._rewrap_setup(e.width))
         return tab
+
+    def audio_diagnostics(self) -> None:
+        """What the app holds and probes; on request a read-only listing of devices and sessions."""
+        from callrec import audiodiag
+
+        win = tk.Toplevel(self.win)
+        win.title("Audio-Diagnose")
+        win.columnconfigure(0, weight=1)
+        win.rowconfigure(1, weight=1)
+        ttk.Label(win, text="Was CallRecorder gerade an Audiogeräten hält und abfragt, welche Arbeitsprozesse laufen – "
+                  "und auf Wunsch eine nur lesende Liste aller Audiogeräte mit ihren Sitzungen (eigene Prozesse "
+                  "markiert).", wraplength=self.px(640)).grid(row=0, column=0, sticky="we", padx=8, pady=8)
+        text = tk.Text(win, width=110, height=32, wrap="word", font=("Consolas", 9))
+        text.grid(row=1, column=0, sticky="nsew", padx=8)
+        bar = ttk.Frame(win)
+        bar.grid(row=2, column=0, sticky="e", padx=8, pady=8)
+
+        def show(live: bool) -> None:
+            text.configure(state="normal")
+            text.delete("1.0", "end")
+            text.insert("end", "Geräte und Sitzungen werden gelesen …" if live else "Wird geladen …")
+
+            def work() -> str:
+                hk = getattr(self.app, "housekeeping", None)
+                lines = audiodiag.status_lines(hk.status()) if hk is not None else ["Noch nicht verfügbar."]
+                if live:
+                    lines += ["", *audiodiag.listing_lines(audiodiag.live_listing())]
+                return "\n".join(lines)
+
+            def done(res: Any) -> None:
+                if not win.winfo_exists():
+                    return
+                text.configure(state="normal")
+                text.delete("1.0", "end")
+                text.insert("end", str(res))
+                text.configure(state="disabled")
+
+            self.bg(work, done, "audio-diagnostics")
+
+        ttk.Button(bar, text="Geräte und Sitzungen auflisten", command=lambda: show(True)).pack(side="left", padx=4)
+        ttk.Button(bar, text="Aktualisieren", command=lambda: show(False)).pack(side="left", padx=4)
+        ttk.Button(bar, text="Schließen", command=win.destroy).pack(side="left", padx=4)
+        win.bind("<Escape>", lambda e: win.destroy())
+        show(False)
 
     def _rewrap_setup(self, width: int) -> None:
         self.setup_summary_lbl.configure(wraplength=max(300, width - self.px(160)))
@@ -1103,6 +1152,23 @@ class MainWindow:
         except (ValueError, IndexError):
             return None
         return Suggestion(ev, ev.participants(), source=self._event_source if self._event_source != "manual" else "graph")
+
+    def open_event_picker(self, _e: Any = None) -> str:
+        """All of today's events, two lines each (time + title, details), filter with many events."""
+        if self.event_combo.instate(["disabled"]):
+            return "break"
+        from datetime import UTC, datetime
+
+        from callrec.ui.eventpicker import event_lines, open_popup
+
+        values = list(self.event_combo.cget("values"))
+        now = datetime.now(UTC)
+        items = [event_lines(e, now) for e in self._events] + [(MANUAL_EVENT, "")]
+        if len(items) != len(values):  # not loaded yet
+            return "break"
+        cur = values.index(self.event_var.get()) if self.event_var.get() in values else -1
+        open_popup(self.event_combo, items, cur, lambda i: self.event_var.set(values[i]))
+        return "break"
 
     def toggle_record(self) -> None:
         if self.controller.is_recording:
@@ -1613,13 +1679,15 @@ class MainWindow:
     # ------------------------------------------------------------------
     # setup checklist
     # ------------------------------------------------------------------
-    def run_checks(self, force_audio: bool = False) -> None:
+    def run_checks(self, force_audio: bool = False, full_audio: bool = False) -> None:
+        """``force_audio``: read the device names again (no device is opened); ``full_audio``: the
+        real PortAudio check of "Geräte prüfen" (opens the devices briefly)."""
         cfg = self.cfg
-        recording = self.controller.is_recording
+        recording = bool(getattr(self.controller, "audio_busy", self.controller.is_recording))
         previous_audio = self._audio_item
         summary_test = self._summary_test
-        resolve: Any = "real"
-        if recording or (previous_audio is not None and not force_audio):
+        resolve: Any = "portaudio" if full_audio else "real"
+        if recording or (previous_audio is not None and not force_audio and not full_audio):
             resolve = None  # keep the previous result; never open devices while recording
 
         def work() -> list[setupcheck.CheckItem]:
@@ -1689,6 +1757,8 @@ class MainWindow:
             self.app.open_readme()
         elif key == setupcheck.A_RECHECK:
             self.run_checks(force_audio=True)
+        elif key == setupcheck.A_CHECK_DEVICES:
+            self.run_checks(force_audio=True, full_audio=True)
         elif key == setupcheck.A_UPDATES:
             self.app.check_updates()
         elif key in (setupcheck.A_AUTOSTART_ON, setupcheck.A_AUTOSTART_OFF):

@@ -8,13 +8,11 @@ import logging
 import sys
 import threading
 import time
-from datetime import UTC, datetime
 from typing import Any
 
 from callrec import paths
 from callrec.config import Config, load_config
 from callrec.controller import Controller
-from callrec.detect import CallDetector
 from callrec.factory import build_calendar_service, build_pipeline, graph_auth, profile_store
 from callrec.hotkey import GlobalHotkey, HotkeyError, parse_hotkey
 from callrec.jobs import ProcessingQueue
@@ -170,36 +168,29 @@ class MeProvider:
         return me
 
 
-def detection_loop(cfg: Config, controller: Controller, ui: Any, stop: threading.Event) -> None:
-    """Poll Teams' capture sessions (and the calendar) and ask - never auto-start."""
-    from datetime import timedelta
+def build_detection(cfg: Config, controller: Controller, post: Any, on_call_suspected: Any = None) -> Any:
+    """The reminder service (see :mod:`callrec.detection`); ``post(fn)`` runs ``fn`` on the UI thread.
+    Started/stopped with :meth:`DetectionService.apply_config` (also when the settings are saved)."""
+    from callrec.detection import DetectionService, remembered_endpoints
 
-    from callrec.audio.wasapi import E_CAPTURE, com_initialized, endpoints_with_active_session
-    from callrec.speakers.threads import set_call_active
+    return DetectionService(
+        cfg, controller, lambda p: post(lambda: controller.on_reminder(p)),
+        remembered=remembered_endpoints(),
+        on_call_suspected=(lambda: post(on_call_suspected)) if on_call_suspected is not None else (lambda: None),
+    )
 
-    detector = CallDetector(cooldown=timedelta(minutes=cfg.detection.cooldown_minutes))
-    events: list[Any] = []
-    last_calendar = 0.0
-    import time
 
-    with com_initialized():
-        while not stop.wait(cfg.detection.poll_interval_s):
-            try:
-                active = bool(endpoints_with_active_session(E_CAPTURE, set(cfg.detection.teams_processes)))
-            except Exception:
-                log.debug("Sitzungsabfrage fehlgeschlagen", exc_info=True)
-                active = False
-            set_call_active(active)  # background processing leaves headroom for the call
-            if cfg.detection.calendar_reminder and controller.calendar.source is not None and time.monotonic() - last_calendar > 300:
-                last_calendar = time.monotonic()
-                try:
-                    events = controller.calendar.upcoming_online_meetings()
-                except Exception:
-                    log.debug("Kalenderabfrage fehlgeschlagen", exc_info=True)
-            prompt = detector.update(datetime.now(UTC), active, controller.is_recording, events)
-            if prompt is not None:
-                log.info("Erinnerung: %s", prompt.reason)
-                ui.post(lambda p=prompt: controller.on_reminder(p))
+def build_autostop_probe(cfg: Config, controller: Controller) -> Any:
+    """Auto-stop's session probe: only the running recording's endpoints (Windows; None elsewhere)."""
+    if sys.platform != "win32":
+        return None
+    from callrec import autostop as autostop_mod
+    from callrec.detection import remembered_endpoints
+
+    remembered = remembered_endpoints()
+    return autostop_mod.windows_probe(lambda: cfg.detection.teams_processes,
+                                      targets=lambda: list(controller.probe_endpoints),
+                                      add_target=controller.add_probe_endpoint, remember=remembered.remember)
 
 
 UPDATE_CHECK_INTERVAL_S = 24 * 3600
@@ -302,7 +293,7 @@ def _run_tk(cfg: Config, log_file: Any, start_minimized: bool, fallback_notice: 
     # automatic end of a recording (its own thread; stops go through controller.stop on the Tk thread)
     from callrec import autostop as autostop_mod
 
-    probe = autostop_mod.windows_probe(lambda: cfg.detection.teams_processes) if sys.platform == "win32" else None
+    probe = build_autostop_probe(cfg, controller)
     autostop = autostop_mod.AutoStopRunner(
         lambda: cfg.autostop, controller, ui.post, ui.notify, probe=probe,
         thread_context=autostop_mod.windows_thread_context if sys.platform == "win32" else autostop_mod._no_context,
@@ -324,6 +315,8 @@ def _run_tk(cfg: Config, log_file: Any, start_minimized: bool, fallback_notice: 
 
     def quit_app() -> None:
         autostop.shutdown()  # no new automatic stop while exiting
+        if actions.detection is not None:
+            actions.detection.stop()
         if controller.is_recording:
             controller.stop("app_quit")
         # do not leave a Whisper worker / download running after exit; the interrupted job is
@@ -397,14 +390,26 @@ def _run_tk(cfg: Config, log_file: Any, start_minimized: bool, fallback_notice: 
 
     actions.schedule_retention()  # automatic deletion of old recordings: at the start, then daily
     actions.schedule_profile_repair()  # once after the update to 0.4.1: rebuild/link the voice profiles
-    if cfg.detection.enabled and sys.platform == "win32":
-        threading.Thread(target=detection_loop, args=(cfg, controller, ui, stop_event), name="detect", daemon=True).start()
+    from callrec.housekeeping import TICK_S, Housekeeping
+
+    detection = build_detection(cfg, controller, ui.post)
+    actions.detection = detection
+    if sys.platform == "win32":
+        detection.apply_config()  # mode "off" (or enabled = false): no thread at all
+    housekeeping = Housekeeping(controller, queue, ui.notify, detection)
+    actions.housekeeping = housekeeping
+    housekeeping.start_orphan_check()  # workers left by a crashed earlier instance of this installation
 
     def health() -> None:
         controller.tick()
         ui.root.after(2000, health)
 
+    def hygiene() -> None:
+        housekeeping.tick()
+        ui.root.after(int(TICK_S * 1000), hygiene)
+
     ui.root.after(2000, health)
+    ui.root.after(int(TICK_S * 1000), hygiene)
     if cfg.ui.start_minimized or start_minimized:
         ui.notify("CallRecorder bereit", f"Fenster: Klick auf das Symbol. Start/Stopp: {cfg.hotkey.toggle}")
     else:

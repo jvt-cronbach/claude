@@ -86,6 +86,8 @@
     cancel_pending: () => R({ ok: true }),
     open_folder: () => R({ ok: true }),
     run_checks: () => R(FIX.checks),
+    audio_diagnostics: (live) => R({ lines: ["Was CallRecorder gerade hält:", "  nichts – kein PortAudio, kein Audio-Stream", "Call-Erkennung: Audio (nur Kommunikationsgerät, nur solange Teams läuft)", "  abgefragtes Gerät: Headset (OpenRun Pro 2 by Shokz) (Windows-Standardgerät für Kommunikation) " + "x".repeat(140)],
+      listing: live ? ["Aufnahmegeräte:", "- Mikrofonarray (AMD Audio Device) (aktiv)  [Standard: console, multimedia]", "    AKTIV    PID 4242   python.exe  << CallRecorder"] : null }),
     setup_action: (k) => R(k.startsWith("settings:") ? { navigate: "settings", page: "summary" } : { ok: true }),
     get_settings: () => R(FIX.settings),
     save_settings: (patch, confirmed) => {

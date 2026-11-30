@@ -52,16 +52,24 @@ document.addEventListener("click", e => {
 });
 // the companion windows must not answer anything from the keyboard (focus belongs to Teams)
 document.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") e.preventDefault(); }, true);
-window.cr = { emit(name, p) { if (name === "state") { S.state = p; render(); } else if (name === "toast") { S.toast = p; render(); } } };
+// the indicator polls its state only while it is shown (Python pushes "visible"; hidden = no timer at all)
+let visible = true, poll = null;
+function setPolling() {
+  const want = kind === "indicator" && booted && visible && document.visibilityState !== "hidden";
+  if (want && !poll) poll = setInterval(async () => { const st = await call("state"); if (st && !st.error) { S.state = st; render(); } }, 1000);
+  else if (!want && poll) { clearInterval(poll); poll = null; }
+}
+document.addEventListener("visibilitychange", setPolling);
+window.cr = { emit(name, p) { if (name === "state") { S.state = p; render(); } else if (name === "toast") { S.toast = p; render(); } else if (name === "visible") { visible = !!(p && p.on); setPolling(); } }, polling: () => !!poll };
 const MQ = matchMedia("(prefers-color-scheme: dark)");
 function theme(mode) { const dark = mode === "dark" || (mode !== "light" && MQ.matches); document.documentElement.dataset.theme = dark ? "dark" : "light"; }
 let booted = false;
 async function boot() {
   if (booted || !api()) return; booted = true;
   const r = await call("ready");
-  if (r) { S.state = r.state; S.toast = r.toast; theme(r.theme); }
+  if (r) { S.state = r.state; S.toast = r.toast; theme(r.theme); if ("visible" in r) visible = !!r.visible; }
   render();
-  if (kind === "indicator") setInterval(async () => { const st = await call("state"); if (st && !st.error) { S.state = st; render(); } }, 1000);
+  setPolling();
 }
 MQ.addEventListener("change", () => theme(document.documentElement.dataset.mode));
 window.addEventListener("pywebviewready", boot);

@@ -141,8 +141,15 @@ def read_control(stream: Iterable[str], gate: LaneGate, on_eof: Callable[[], Non
     The parent keeps stdin open as long as it waits for the worker; the end of the stream while the
     worker still runs means the parent is gone (app killed, crashed, updater). ``on_eof`` then ends
     the worker - otherwise a worker paused for a call would wait forever, holding the model in memory."""
+    from callrec import children
+
+    guard = children.GUARD
+    if guard is not None:
+        guard.heartbeats_expected()
     try:
         for line in stream:
+            if guard is not None:
+                guard.beat()  # any line (LANES or the parent's PING) = the app still waits for us
             parts = line.split()
             if len(parts) == 2 and parts[0] == "LANES":
                 try:

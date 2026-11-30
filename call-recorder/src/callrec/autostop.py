@@ -47,6 +47,7 @@ REASON_TEXT = {
     MAX_DURATION: "Höchstdauer erreicht",
     APP_QUIT: "CallRecorder wurde beendet",
     "system_shutdown": "Windows wurde heruntergefahren oder abgemeldet",
+    "device_lost": "beide Audiogeräte liefern nichts mehr (getrennt oder Ruhezustand)",
 }
 
 
@@ -306,17 +307,94 @@ def probe_result(sessions: list[Any], errors: list[str]) -> ProbeResult:
     return ProbeResult(False, "", listed)
 
 
-def windows_probe(process_names: Callable[[], list[str]]) -> Callable[[], ProbeResult]:
-    """Session probe for the real PC (pycaw). Needs COM in the calling thread."""
+class WindowsProbe:
+    """Session probe during a recording (pycaw, COM in the calling thread = the auto-stop thread).
 
-    def probe() -> ProbeResult:
+    Probes only the recording's endpoints (``targets()``: the endpoint of the recorded microphone and
+    the one Teams was active on at the start). While Teams was not seen there, a full scan of all
+    capture endpoints runs at most every ``full_every_s`` (Teams set to another device than the one
+    recorded) - an endpoint found that way is added to the targets and remembered for the idle
+    detection. :meth:`release` drops the COM objects once the recording is over."""
+
+    def __init__(self, process_names: Callable[[], list[str]], targets: Callable[[], list[str]] = lambda: [],
+                 add_target: Callable[[str], None] = lambda eid: None,
+                 remember: Callable[[str, str], None] = lambda eid, name: None,
+                 clock: Callable[[], float] = time.monotonic, full_every_s: float = 30.0) -> None:
+        self.process_names = process_names
+        self.targets = targets
+        self.add_target = add_target
+        self.remember = remember
+        self.clock = clock
+        self.full_every_s = full_every_s
+        self._api: Any = None
+        self._names: dict[str, str] = {}
+        self._last_full = float("-inf")
+        self._remembered: set[str] = set()
+
+    def release(self) -> None:
+        api, self._api = self._api, None
+        self._last_full = float("-inf")
+        self._remembered = set()
+        if api is not None:
+            with contextlib.suppress(Exception):
+                api.release()
+
+    def _full_scan(self, errors: list[str]) -> list[Any]:
         from callrec.audio.wasapi import E_CAPTURE, call_app_sessions
 
-        errors: list[str] = []
-        sessions = call_app_sessions(E_CAPTURE, process_names(), errors=errors)
-        return probe_result(sessions, errors)
+        self._last_full = self.clock()
+        return call_app_sessions(E_CAPTURE, self.process_names(), errors=errors)
 
-    return probe
+    def __call__(self) -> ProbeResult:
+        from callrec.audio.endpoints import PROBE_LOCK, SESSION_ACTIVE, CoreAudio, call_app_family
+        from callrec.audio.wasapi import CallAppSession
+
+        errors: list[str] = []
+        if not PROBE_LOCK.acquire(timeout=2.0):
+            return ProbeResult(None)
+        try:
+            ids = list(self.targets())
+            if not ids:  # endpoint unknown (resolution failed): the full scan, as before 0.4.2
+                return probe_result(self._full_scan(errors), errors)
+            family = call_app_family(self.process_names())
+            if not family:  # no Teams process: Teams has no session anywhere (no audio API needed)
+                return probe_result([], errors)
+            if self._api is None:
+                self._api = CoreAudio()
+            api = self._api
+            sessions: list[Any] = []
+            for eid in ids:
+                try:
+                    if eid not in self._names:
+                        self._names[eid] = api.friendly_name(eid)
+                    for si in api.sessions(eid):
+                        if si.pid in family:
+                            sessions.append(CallAppSession(self._names[eid], family[si.pid], si.pid,
+                                                           si.state == SESSION_ACTIVE, eid))
+                except Exception as exc:
+                    errors.append(f"Gerät: {exc}")
+                    api.forget(eid)
+            if not any(s.active for s in sessions) and self.clock() - self._last_full >= self.full_every_s:
+                for s in self._full_scan(errors):
+                    if s.endpoint_id and s.endpoint_id not in ids:
+                        if s.active:
+                            log.info("Teams nutzt während der Aufnahme ein anderes Gerät: %s", s.endpoint)
+                            self.add_target(s.endpoint_id)
+                        sessions.append(s)
+            for s in sessions:
+                if s.active and s.endpoint_id and s.endpoint_id not in self._remembered:
+                    self._remembered.add(s.endpoint_id)
+                    self.remember(s.endpoint_id, s.endpoint)
+            return probe_result(sessions, errors)
+        finally:
+            PROBE_LOCK.release()
+
+
+def windows_probe(process_names: Callable[[], list[str]], targets: Callable[[], list[str]] = lambda: [],
+                  add_target: Callable[[str], None] = lambda eid: None,
+                  remember: Callable[[str, str], None] = lambda eid, name: None) -> WindowsProbe:
+    """Session probe for the real PC (pycaw). Needs COM in the calling thread."""
+    return WindowsProbe(process_names, targets, add_target, remember)
 
 
 def windows_thread_context() -> contextlib.AbstractContextManager[None]:
@@ -373,6 +451,8 @@ class AutoStopRunner:
         self._thread: threading.Thread | None = None
         self._last_obs: Observation | None = None
         self._message = ""
+        self._ctx: Any = None
+        self._probe_used = False
 
     # -- lifecycle -----------------------------------------------------------
     def start(self) -> None:
@@ -382,7 +462,10 @@ class AutoStopRunner:
     def shutdown(self) -> None:
         self._stop.set()
 
-    def _run(self) -> None:
+    def _enter_context(self) -> None:
+        """COM for this thread - lazily, at the first probe of a recording (not at the app start)."""
+        if self._ctx is not None:
+            return
         try:
             ctx = self.thread_context()
             ctx.__enter__()
@@ -392,6 +475,9 @@ class AutoStopRunner:
             log.exception("Automatisches Aufnahme-Ende: COM-Initialisierung fehlgeschlagen")
             ctx = _no_context()
             ctx.__enter__()
+        self._ctx = ctx
+
+    def _run(self) -> None:
         try:
             while not self._stop.wait(self.tick_s):
                 try:
@@ -399,8 +485,16 @@ class AutoStopRunner:
                 except Exception:  # never let the safety net die
                     log.exception("Automatisches Aufnahme-Ende: Prüfung fehlgeschlagen")
         finally:
+            self._release_probe()
+            if self._ctx is not None:
+                with contextlib.suppress(Exception):
+                    self._ctx.__exit__(None, None, None)
+
+    def _release_probe(self) -> None:
+        release = getattr(self.probe, "release", None)
+        if callable(release):
             with contextlib.suppress(Exception):
-                ctx.__exit__(None, None, None)
+                release()
 
     # -- one poll ------------------------------------------------------------
     def _poll_probe(self, now: float) -> ProbeResult:
@@ -410,6 +504,8 @@ class AutoStopRunner:
         if now - self._last_probe < self.probe_interval_s:
             return self._probe_state
         self._last_probe = now
+        self._enter_context()
+        self._probe_used = True
         try:
             res = self.probe()
             self._probe_error_logged = False
@@ -430,6 +526,9 @@ class AutoStopRunner:
             with self._lock:
                 self._session = 0
                 self._last_obs = None
+            if self._probe_used:  # recording over: no COM object of the probe stays alive in idle
+                self._probe_used = False
+                self._release_probe()
             return None
         session = c.session_id
         now = self.clock()

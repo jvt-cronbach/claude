@@ -2,20 +2,30 @@
 
 Everything Windows-specific is imported lazily inside functions so that this
 module can be imported (and type-checked) on any platform.
+
+PortAudio is only initialised here (:class:`WasapiBackend`): at a recording start and on the
+explicit "Geräte prüfen". Its initialisation activates an ``IAudioClient`` on every endpoint
+(PortAudio's WASAPI host API reads each device's mix format), so it never runs in idle, at the
+app start or when the settings open - device NAMES come from :mod:`callrec.audio.endpoints`.
+Every initialise/open/close/terminate holds :data:`callrec.audio.registry.PA_LOCK` and is tracked
+in :data:`callrec.audio.registry.REGISTRY`.
 """
 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import logging
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
 from callrec.audio.capture import DataCallback, DeviceSpec
-from callrec.audio.devices import base_name, match_device
+from callrec.audio.devices import base_name, map_endpoint
+from callrec.audio.registry import API_COUNTER, PA_LOCK, REGISTRY
 from callrec.detect import match_call_process
 
 log = logging.getLogger(__name__)
@@ -49,20 +59,88 @@ def com_initialized() -> Iterator[None]:
 
 
 def default_endpoint_name(flow: int, role: int = E_COMMUNICATIONS) -> tuple[str, str] | None:
-    """(friendly name, endpoint id) of the Windows default device for ``role``."""
+    """(friendly name, endpoint id) of the Windows default device for ``role`` (one property read)."""
     _require_windows()
-    from pycaw.pycaw import AudioUtilities
+    from callrec.audio.endpoints import CoreAudio
 
     try:
-        enumerator = AudioUtilities.GetDeviceEnumerator()
-        dev = enumerator.GetDefaultAudioEndpoint(flow, role)
-        wrapped = AudioUtilities.CreateDevice(dev)
+        api = CoreAudio()
+        eid = api.default_id(flow, role)
+        if not eid:
+            return None
+        return api.friendly_name(eid), eid
     except Exception:
         log.exception("Standardgerät (flow=%s, role=%s) nicht ermittelbar", flow, role)
         return None
-    if wrapped is None:
-        return None
-    return str(wrapped.FriendlyName or ""), str(wrapped.id or "")
+
+
+def endpoint_names(timeout: float = 8.0) -> tuple[list[str], list[str]]:
+    """Friendly names of the active capture and render endpoints for the settings and the setup
+    checklist - without PortAudio and without ``IAudioClient`` (see :mod:`callrec.audio.endpoints`).
+    Runs in its own short-lived thread (own COM apartment). ([], []) off Windows or on error."""
+    if sys.platform != "win32":
+        return [], []
+    out: dict[str, Any] = {}
+
+    def work() -> None:
+        from callrec.audio.endpoints import CoreAudio
+
+        try:
+            with com_initialized():
+                api = CoreAudio()
+                try:
+                    out["mics"] = [e.name for e in api.list_endpoints(E_CAPTURE)]
+                    out["outs"] = [e.name for e in api.list_endpoints(E_RENDER)]
+                    for flow, key in ((E_CAPTURE, "def_mic"), (E_RENDER, "def_out")):
+                        eid = api.default_id(flow, E_COMMUNICATIONS)
+                        out[key] = api.friendly_name(eid) if eid else ""
+                finally:
+                    api.release()
+        except Exception as exc:  # noqa: BLE001
+            out["error"] = exc
+
+    t = threading.Thread(target=work, name="endpoint-names", daemon=True)
+    t.start()
+    t.join(timeout)
+    if "error" in out:
+        log.warning("Geräteliste nicht verfügbar: %s", out["error"])
+    return list(out.get("mics") or []), list(out.get("outs") or [])
+
+
+def communication_defaults(timeout: float = 8.0, lists: bool = False) -> dict[str, Any]:
+    """For the setup checklist without PortAudio: {"mic": name, "out": name, "mics": [...],
+    "outs": [...]} from the endpoint API (names only). ``lists=False``: only the two communications
+    defaults are read (with "auto" devices nothing else is needed - no other endpoint is looked at)."""
+    if sys.platform != "win32":
+        raise WasapiUnavailable("Nur unter Windows prüfbar.")
+    out: dict[str, Any] = {}
+
+    def work() -> None:
+        from callrec.audio.endpoints import CoreAudio
+
+        try:
+            with com_initialized():
+                api = CoreAudio()
+                try:
+                    for flow, key in ((E_CAPTURE, "mic"), (E_RENDER, "out")):
+                        eid = api.default_id(flow, E_COMMUNICATIONS)
+                        out[key] = api.friendly_name(eid) if eid else ""
+                    if lists:
+                        out["mics"] = [e.name for e in api.list_endpoints(E_CAPTURE)]
+                        out["outs"] = [e.name for e in api.list_endpoints(E_RENDER)]
+                finally:
+                    api.release()
+        except Exception as exc:  # noqa: BLE001
+            out["error"] = exc
+
+    t = threading.Thread(target=work, name="endpoint-defaults", daemon=True)
+    t.start()
+    t.join(timeout)
+    if "error" in out:
+        raise WasapiUnavailable(str(out["error"]))
+    if "mic" not in out:
+        raise WasapiUnavailable("Windows hat die Geräteliste nicht rechtzeitig geliefert.")
+    return out
 
 
 @dataclass(frozen=True)
@@ -73,6 +151,7 @@ class CallAppSession:
     process: str  # e.g. "ms-teams.exe" or "msedgewebview2.exe (gestartet von ms-teams.exe)"
     pid: int
     active: bool  # AudioSessionStateActive (the app is capturing right now)
+    endpoint_id: str = ""
 
     def describe(self) -> str:
         return f"{self.process} (PID {self.pid}) auf {self.endpoint}"
@@ -91,8 +170,10 @@ def _ancestor_names(proc: Any, limit: int = 4) -> list[str]:
 
 def call_app_sessions(flow: int, process_names: set[str] | list[str],
                       errors: list[str] | None = None) -> list[CallAppSession]:
-    """All audio sessions (active or not) of the configured call app on active endpoints of ``flow``.
+    """All audio sessions (active or not) of the configured call app on ALL active endpoints of ``flow``.
 
+    A full scan: only at a recording start (to record the device Teams uses) and, during a
+    recording, as a fallback while Teams was not seen on the recording's endpoint - never in idle.
     Must run in a thread with COM initialised (:func:`com_initialized`). Errors for single
     devices/sessions are skipped (devices come and go, e.g. Bluetooth profile switches) and, if
     ``errors`` is given, noted there - the result is then possibly incomplete."""
@@ -100,6 +181,7 @@ def call_app_sessions(flow: int, process_names: set[str] | list[str],
     from pycaw.pycaw import AudioUtilities, IAudioSessionControl2
     from pycaw.utils import AudioSession
 
+    API_COUNTER.add("FullScan")
     found: list[CallAppSession] = []
     for dev in AudioUtilities.GetAllDevices(flow, DEVICE_STATE_ACTIVE):
         if dev is None:
@@ -130,7 +212,7 @@ def call_app_sessions(flow: int, process_names: set[str] | list[str],
                 if matched is None:
                     continue
                 found.append(CallAppSession(str(dev.FriendlyName), matched, int(proc.pid),
-                                            state == 1))  # 1 = AudioSessionStateActive
+                                            state == 1, str(getattr(dev, "id", "") or "")))  # 1 = active
             except Exception:
                 continue
     return found
@@ -147,33 +229,64 @@ def endpoints_with_active_session(flow: int, process_names: set[str]) -> list[st
 
 
 class _PaStream:
-    def __init__(self, stream: Any) -> None:
+    def __init__(self, stream: Any, desc: str) -> None:
         self._stream = stream
+        self._closed = False
+        self._rid = REGISTRY.add("stream", desc, self.stop)
 
     def start(self) -> None:
-        self._stream.start_stream()
+        with PA_LOCK:
+            self._stream.start_stream()
 
     def stop(self) -> None:
-        try:
-            if self._stream.is_active():
-                self._stream.stop_stream()
-        finally:
-            self._stream.close()
+        if self._closed:
+            return
+        with PA_LOCK:
+            try:
+                if self._stream.is_active():
+                    self._stream.stop_stream()
+            except Exception:
+                log.debug("Stream nicht anhaltbar (Gerät weg?)", exc_info=True)
+            finally:
+                self._closed = True
+                REGISTRY.remove(self._rid)
+                self._stream.close()
 
     def is_active(self) -> bool:
-        return bool(self._stream.is_active())
+        return not self._closed and bool(self._stream.is_active())
 
 
 class WasapiBackend:
-    """CaptureBackend implementation for Windows."""
+    """CaptureBackend implementation for Windows: one PortAudio initialisation, closed exactly once.
+
+    Use as a context manager (``with WasapiBackend() as b``) or call :meth:`close` in ``finally``."""
 
     def __init__(self, teams_processes: list[str] | None = None) -> None:
         _require_windows()
         import pyaudiowpatch as pyaudio
 
         self._pyaudio = pyaudio
-        self._pa = pyaudio.PyAudio()
         self.teams_processes = set(teams_processes or [])
+        self._closed = False
+        self._streams: list[_PaStream] = []
+        # endpoints the auto-stop probes during the recording: the mic's endpoint and where Teams was active
+        self.probe_endpoints: list[str] = []
+        self.teams_endpoint: tuple[str, str] | None = None  # (id, name) Teams was active on at the start
+        with PA_LOCK:
+            if REGISTRY.pa_active:
+                # PortAudio is reference counted: a leftover initialisation would keep the device list of
+                # back then (a headset plugged in since would be missing) - close it first
+                REGISTRY.force_close_all("Vor neuer PortAudio-Initialisierung")
+            API_COUNTER.add("Pa_Initialize")
+            self._pa = pyaudio.PyAudio()
+            REGISTRY.note_init()
+            self._rid = REGISTRY.add("backend", "PortAudio (WASAPI)", self.close)
+
+    def __enter__(self) -> WasapiBackend:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     # -- enumeration ---------------------------------------------------
     def _wasapi_devices(self) -> list[dict[str, Any]]:
@@ -203,64 +316,143 @@ class WasapiBackend:
         return [base_name(d.name) for d in self.loopback_devices()]
 
     # -- resolution ----------------------------------------------------
-    def _auto_name(self, flow: int) -> str:
-        # 1) the endpoint Teams is actively using, 2) Windows default communications device
+    def _endpoints(self, flow: int) -> tuple[dict[str, str], str]:
+        """({friendly name: endpoint id} of the active endpoints, communications default name)."""
+        from callrec.audio.endpoints import CoreAudio
+
+        try:
+            with com_initialized():
+                api = CoreAudio()
+                try:
+                    by_name = {e.name: e.id for e in api.list_endpoints(flow)}
+                    eid = api.default_id(flow, E_COMMUNICATIONS)
+                    return by_name, (api.friendly_name(eid) if eid else "")
+                finally:
+                    api.release()
+        except Exception:
+            log.exception("Endpunkte nicht ermittelbar")
+            return {}, ""
+
+    def _auto_name(self, flow: int, comm_default: str) -> str:
+        # 1) the endpoint Teams is actively using (a full scan - this is the recording start), 2) the
+        # Windows default communications device
         if self.teams_processes:
+            from callrec.audio.endpoints import PROBE_LOCK
+
             try:
-                with com_initialized():
-                    active = endpoints_with_active_session(flow, self.teams_processes)
+                with PROBE_LOCK, com_initialized():
+                    active = [s for s in call_app_sessions(flow, self.teams_processes) if s.active]
                 if active:
-                    log.info("Teams nutzt aktiv: %s", active[0])
-                    return active[0]
+                    log.info("Teams nutzt aktiv: %s", active[0].endpoint)
+                    if flow == E_CAPTURE:
+                        self.teams_endpoint = (active[0].endpoint_id, active[0].endpoint)
+                    return active[0].endpoint
             except Exception:
                 log.exception("Teams-Gerät nicht ermittelbar")
-        with com_initialized():
-            found = default_endpoint_name(flow, E_COMMUNICATIONS)
-        return found[0] if found else ""
+        return comm_default
 
     def resolve_devices(self, mic_pref: str, loopback_pref: str) -> tuple[DeviceSpec, DeviceSpec]:
+        """The PortAudio devices to record: endpoint names (Windows API) mapped to the PortAudio
+        WASAPI devices of THIS initialisation (current device list - also after a device change)."""
         mics = self.capture_devices()
         loops = self.loopback_devices()
         if not mics:
             raise WasapiUnavailable("Kein WASAPI-Mikrofon gefunden.")
         if not loops:
             raise WasapiUnavailable("Kein WASAPI-Loopback-Gerät gefunden.")
+        cap_eps, cap_default = self._endpoints(E_CAPTURE)
+        ren_eps, ren_default = self._endpoints(E_RENDER)
 
-        mic_name = self._auto_name(E_CAPTURE) if mic_pref.strip().lower() == "auto" else mic_pref
-        mic = match_device(mics, mic_name)
+        mic_name = self._auto_name(E_CAPTURE, cap_default) if mic_pref.strip().lower() == "auto" else mic_pref
+        default_in = self._default_index(d_in=True)
+        mic, note = map_endpoint(mics, mic_name, default_in)
+        if note:
+            log.info("Mikrofon %r: %s", mic_name, note)
         if mic is None:
             log.warning("Mikrofon %r nicht gefunden - verwende WASAPI-Standardeingang", mic_name)
-            info = self._pa.get_default_wasapi_device(d_in=True)
-            mic = self._spec(info, "mic")
+            mic = self._spec(self._pa.get_default_wasapi_device(d_in=True), "mic")
+        mic = dataclasses.replace(mic, endpoint_id=self._endpoint_id(cap_eps, mic.name))
 
-        loop_name = self._auto_name(E_RENDER) if loopback_pref.strip().lower() == "auto" else loopback_pref
-        loop = match_device(loops, loop_name)
+        loop_name = self._auto_name(E_RENDER, ren_default) if loopback_pref.strip().lower() == "auto" else loopback_pref
+        loop, note = map_endpoint(loops, loop_name)
+        if note:
+            log.info("Ausgabegerät %r: %s", loop_name, note)
         if loop is None:
             log.warning("Ausgabegerät %r nicht gefunden - verwende Standard-Loopback", loop_name)
             loop = self._spec(self._pa.get_default_wasapi_loopback(), "loopback")
+        loop = dataclasses.replace(loop, endpoint_id=self._endpoint_id(ren_eps, base_name(loop.name)))
+        self.probe_endpoints = [e for e in (mic.endpoint_id, self.teams_endpoint[0] if self.teams_endpoint else "")
+                                if e]
+        self.probe_endpoints = list(dict.fromkeys(self.probe_endpoints))
         return mic, loop
+
+    def _default_index(self, d_in: bool) -> str:
+        try:
+            return str(self._pa.get_default_wasapi_device(d_in=d_in)["index"])
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _endpoint_id(by_name: dict[str, str], pa_name: str) -> str:
+        specs = [DeviceSpec(eid, name, 0, 0, "") for name, eid in by_name.items()]
+        found, _note = map_endpoint(specs, base_name(pa_name))
+        return found.id if found is not None else ""
 
     # -- streams -------------------------------------------------------
     def open_stream(self, device: DeviceSpec, on_data: DataCallback, frames_per_buffer: int) -> _PaStream:
         pa = self._pyaudio
+        if self._closed:
+            raise WasapiUnavailable("PortAudio ist bereits beendet.")
 
         def callback(in_data: bytes | None, frame_count: int, time_info: dict[str, float], status: int) -> tuple[None, int]:
             if in_data:
                 on_data(in_data, time.monotonic())
             return (None, pa.paContinue)
 
-        stream = self._pa.open(
-            format=pa.paInt16,
-            channels=device.channels,
-            rate=device.sample_rate,
-            input=True,
-            input_device_index=int(device.id),
-            frames_per_buffer=frames_per_buffer,
-            stream_callback=callback,
-            start=False,
-        )
-        return _PaStream(stream)
+        with PA_LOCK:
+            API_COUNTER.add("Pa_OpenStream", device.endpoint_id)
+            stream = self._pa.open(
+                format=pa.paInt16,
+                channels=device.channels,
+                rate=device.sample_rate,
+                input=True,
+                input_device_index=int(device.id),
+                frames_per_buffer=frames_per_buffer,
+                stream_callback=callback,
+                start=False,
+            )
+            s = _PaStream(stream, f"{device.kind}: {base_name(device.name)}")
+            self._streams.append(s)
+            return s
 
     def close(self) -> None:
-        with contextlib.suppress(Exception):
-            self._pa.terminate()
+        """Close every stream (errors ignored) and ALWAYS reach ``Pa_Terminate``. Idempotent.
+
+        PyAudio.terminate() closes its streams in a loop without try (pyaudiowpatch 0.2.12.9
+        ``PyAudio.terminate``): one stream whose close raises would skip ``pa.terminate()`` and leave
+        PortAudio initialised - so the streams are closed here first, each on its own."""
+        with PA_LOCK:
+            if self._closed:
+                return
+            self._closed = True
+            for s in self._streams:
+                try:
+                    s.stop()
+                except Exception:
+                    log.warning("Audio-Stream ließ sich nicht schließen", exc_info=True)
+            self._streams = []
+            for st in list(getattr(self._pa, "_streams", ()) or ()):
+                try:
+                    st.close()
+                except Exception:
+                    log.debug("PortAudio-Stream ließ sich nicht schließen", exc_info=True)
+            with contextlib.suppress(Exception):
+                self._pa._streams = set()
+            try:
+                API_COUNTER.add("Pa_Terminate")
+                self._pa.terminate()
+            except Exception:
+                log.warning("PortAudio ließ sich nicht sauber beenden", exc_info=True)
+            finally:
+                REGISTRY.note_terminate()
+                REGISTRY.remove(self._rid)

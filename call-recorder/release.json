@@ -1,20 +1,18 @@
 {
   "schema": 1,
-  "version": "0.4.1",
+  "version": "0.4.2",
   "commit": "bb5106c824d35ea887fe2cba454b873595b0abd2",
-  "date": "2026-11-25",
+  "date": "2026-11-30",
   "notes": [
-    "Sprechererkennung lernt jetzt wirklich: Bekannte Personen werden deutlich öfter automatisch erkannt. Es konkurrieren nur noch die Teilnehmenden des Termins miteinander („wer von diesen Personen ist diese Stimme?“) – Stimmprofile von nicht eingeladenen Personen blockieren eine Zuordnung nur noch, wenn sie klar besser passen.",
-    "Gespräche mit genau einer weiteren Person: Die Stimme der Gegenseite bekommt immer deren Namen – auch ohne Stimmprofil – und das Profil lernt daraus. Abgesagte Personen, Besprechungsräume, Verteiler und optionale Teilnehmende ohne Zusage zählen dabei nicht mehr mit (bisher schalteten sie diese Regel ab).",
-    "Ein Stimmprofil hält jetzt mehrere Stimmproben (z. B. Headset und Laptop) statt eines Durchschnitts. Gelernt wird schon ab 12 s sauberer Sprache (bisher 20 s), erkannt ab 6 s (bisher 8 s).",
-    "Ausschlussregel: Sind alle Teilnehmenden bis auf eine Person erkannt und ist genau eine Stimme übrig, bekommt sie den Namen dieser Person – außer die Stimme ähnelt einer schon erkannten Stimme oder klingt klar nach jemand anderem.",
-    "Eingetippte Namen werden verknüpft: „Anna“ wird bei der Teilnehmerin „Müller, Anna“ zu dieser Person; ein früher eingetipptes Profil wird einmal vorgeschlagen und nach der Bestätigung mit dem Kalender verknüpft.",
-    "Sprecher zuordnen: Offene Stimmen sind mit dem wahrscheinlichsten Namen und seiner Ähnlichkeit vorbelegt; „Alle Vorschläge übernehmen“ bestätigt alle mit einem Klick. „Warum?“ zeigt je Stimme die Kandidaten, ihre Werte und welche Regel entschieden hat bzw. warum nicht.",
-    "Details einer Aufnahme: „Warum (nicht) erkannt?“, „Sprecher neu erkennen“ (neue Regeln, eigene Zuordnungen bleiben) und „Diagnose der Sprechererkennung exportieren“ – eine kleine Datei nur mit Zahlen und Regelergebnissen, ohne Ton, Text und Stimmmerkmale; Namen nur auf Wunsch. Befehl: callrec diagnostics \"<Ordner>\".",
-    "Stimmprofile verwalten: je Person, wie oft sie zuletzt automatisch erkannt bzw. selbst zugeordnet wurde, Anzahl und Herkunft der Stimmproben und die letzten Ähnlichkeiten; Einstellung „nie automatisch“ bzw. „immer erkennen (auch ohne Einladung)“; „Sprecher in allen Aufnahmen neu erkennen“.",
-    "Einmalig nach dem Update: Angebot, die Stimmprofile aus den eigenen Zuordnungen neu aufzubauen, eingetippte Namen mit dem Kalender zu verknüpfen und dieselbe Person unter zwei Adressen zusammenzuführen. Beitragen können nur Aufnahmen, deren Sprecherdaten noch vorhanden sind (das automatische Löschen entfernt sie nach 7 Tagen).",
-    "Die bisherigen Standardwerte in config.toml werden auf die neuen umgestellt; selbst geänderte Werte bleiben.",
-    "Unsichere automatische Namen sind als „unsicher – bitte bestätigen“ markiert: Die Verarbeitung zeigt dafür die Zuordnung mit einem Klick zum Bestätigen, bevor Zusammenfassung und Übergabe entstehen (Schwelle einstellbar). Vor „Reparieren“ und „Sprecher in allen Aufnahmen neu erkennen“ wird eine Sicherung angelegt; „Sicherung wiederherstellen …“ macht beides rückgängig."
+    "Im Leerlauf fasst CallRecorder das eingebaute Mikrofon nicht mehr an: Die Call-Erkennung fragt nur noch das Windows-Standardgerät für Kommunikation ab (z. B. das Headset) – und nur, solange Teams läuft. Ohne laufendes Teams wird nur noch einmal pro Minute nachgesehen, ob Teams gestartet wurde, ganz ohne Audio-Abfrage.",
+    "Die Abfrage läuft alle 15 s statt alle 3 s (ein erkannter Call wird nach 3 s bestätigt), pausiert während einer Aufnahme und 30 s nach dem Aufwachen aus dem Ruhezustand. Neue Einstellung „Wie ein Call erkannt wird“: Audio (Standard), Nur Kalender (keine Audio-Abfrage, Erinnerung nur bei Online-Terminen) oder Aus. Ein- und Ausschalten wirkt sofort, auch im klassischen Fenster (Einstellungen › Aufnahme-Ende).",
+    "Ist Teams auf ein anderes Mikrofon als das Kommunikationsgerät eingestellt, merkt sich CallRecorder dieses Gerät, sobald Teams dort während einer Aufnahme gesehen wurde, und fragt es danach ebenfalls ab. Die Kalender-Erinnerung funktioniert unabhängig davon.",
+    "Beim Start und beim Öffnen der Einstellungen werden die Audiogeräte nicht mehr geöffnet – es werden nur ihre Namen gelesen. Der vollständige Gerätetest läuft nur noch auf „Geräte prüfen“ (Einrichtung) und beim Start einer Aufnahme.",
+    "Aufräumen garantiert: Audiogeräte werden bei jedem Abbruch und Fehler wieder freigegeben; ein Wächter prüft im Leerlauf, dass nichts mehr offen ist, schließt Übriggebliebenes und meldet es einmal. Fallen während einer Aufnahme beide Geräte aus (getrennt, Ruhezustand), wird die Aufnahme nach 10 s sauber beendet – das Aufgenommene bleibt.",
+    "Keine verwaisten Hintergrundprozesse mehr: Transkriptions- und Sprecher-Prozesse beenden sich selbst, wenn die App weg ist oder sich nicht mehr meldet; übrig gebliebene Prozesse werden im Leerlauf und beim Start (nach einem Absturz) erkannt und beendet – nur die eigenen dieser Installation.",
+    "Neue Oberfläche: Die Aufnahme-Anzeige und das Fenster „Call erkannt“ werden erst bei Bedarf erstellt und danach wieder geschlossen (weniger Hintergrundprozesse); die Aufnahme-Anzeige fragt nichts mehr ab, solange sie versteckt ist.",
+    "Termin wählen: Die Liste „Anderer Termin“ zeigt jetzt alle Termine des Tages vollständig lesbar – zweizeilig, scrollbar, mit Filterfeld und Tastatursteuerung; ebenso „Termin zuordnen“ und die Terminauswahl im klassischen Fenster.",
+    "Audio-Diagnose (Einrichtung › Audio-Diagnose bzw. callrec audio-status): was CallRecorder gerade an Audiogeräten hält, welches Gerät wie oft abgefragt wird, laufende Arbeitsprozesse – und auf Wunsch eine Liste aller Audiogeräte mit ihren Sitzungen."
   ],
   "python": ">=3.12,<3.14"
 }

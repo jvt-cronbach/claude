@@ -340,6 +340,126 @@ async function overflow(p) {
     check(focusVisible, "Fokus sichtbar");
   });
 
+  // event pickers with 25 events of a day and titles up to 120 characters (user report: entries clipped
+  // and unreadable in the "Anderer Termin" pull-down): every entry listed, reachable, inside the window
+  async function clippedOptions(p, listSel, itemSel) {
+    return p.evaluate(([ls, is]) => {
+      const out = [];
+      const list = document.querySelector(ls); if (!list) return ["Liste fehlt"];
+      const lr = list.getBoundingClientRect();
+      if (lr.left < -1 || lr.right > innerWidth + 1 || lr.top < -1 || lr.bottom > innerHeight + 1) out.push(`Liste außerhalb des Fensters ${Math.round(lr.left)},${Math.round(lr.top)}–${Math.round(lr.right)},${Math.round(lr.bottom)}`);
+      for (const o of list.querySelectorAll(is)) {
+        if (o.hidden) continue;
+        o.scrollIntoView({ block: "nearest" });
+        const r = o.getBoundingClientRect(), l = list.getBoundingClientRect();
+        if (r.left < l.left - 1 || r.right > l.right + 1) out.push(`waagrecht abgeschnitten: ${o.textContent.trim().slice(0, 40)}`);
+        if (r.top < l.top - 1 || r.bottom > l.bottom + 1) out.push(`nicht erreichbar: ${o.textContent.trim().slice(0, 40)}`);
+        for (const el of o.querySelectorAll("*")) {
+          if (el.closest(".evo-l1")) continue;  // line one: ellipsis by design, full text on hover/focus (checked below)
+          if (el.scrollWidth > el.clientWidth + 2 && getComputedStyle(el).overflowX !== "visible") out.push(`Text abgeschnitten: ${el.textContent.trim().slice(0, 40)}`);
+        }
+      }
+      return out.slice(0, 6);
+    }, [listSel, itemSel]);
+  }
+  const fullOnFocus = (p, sel) => p.evaluate(s => {
+    const l1 = document.activeElement && document.activeElement.querySelector(s);
+    if (!l1) return "kein fokussierter Eintrag";
+    return l1.scrollWidth <= l1.clientWidth + 1 ? "" : `${l1.scrollWidth}>${l1.clientWidth}`;
+  }, sel);
+  for (const [w, hgt, zoom] of [[1366, 768, 1.5], [1920, 1080, 1.25], [1366, 768, 1]]) {
+    await scenario(`event_picker_25_${w}_z${Math.round(zoom * 100)}`, async check => {
+      const p = await page(browser, { w, h: hgt, zoom, extra: "window.__FIX.calendar = window.__FIX.calendar_many;" });
+      await p.click("#ev-btn");
+      await p.waitForSelector("#ev-pop");
+      check(await p.evaluate(() => document.activeElement.id) === "ev-q", "Filterfeld hat den Fokus");
+      check(await p.$$eval("#ev-list .evo", els => els.length) === 25, "alle 25 Termine gelistet");
+      const c = await clippedOptions(p, "#ev-list", ".evo");
+      check(c.length === 0, `Popover: ${c.join(" | ")}`);
+      const o = await overflow(p);
+      check(o.length === 0, `Überlauf: ${o.join(" | ")}`);
+      await p.evaluate(() => { document.querySelector("#ev-list").scrollTop = 0; });
+      await shot(p, `event-picker_${w}_z${Math.round(zoom * 100)}`);
+      await p.keyboard.press("ArrowDown");
+      check(await p.evaluate(() => document.activeElement.classList.contains("evo")), "Pfeil nach unten: erster Termin");
+      check(await fullOnFocus(p, ".evo-l1") === "", "fokussierter Eintrag zeigt den ganzen Titel");
+      await p.keyboard.press("End");
+      check(await p.evaluate(() => document.activeElement === [...document.querySelectorAll("#ev-list .evo")].pop()), "Ende: letzter Termin");
+      check(await fullOnFocus(p, ".evo-l1") === "", "letzter Eintrag ganz lesbar");
+      await shot(p, `event-picker-end_${w}_z${Math.round(zoom * 100)}`);
+      await p.keyboard.press("Home");
+      await p.keyboard.type("daten");  // type-to-filter from the list
+      const vis = await p.$$eval("#ev-list .evo", els => els.filter(e => !e.hidden).length);
+      check(vis > 0 && vis < 25, `Filter „daten“: ${vis} Treffer`);
+      await p.keyboard.press("ArrowDown");
+      const subject = await p.evaluate(() => document.activeElement.querySelector(".evo-s").textContent);
+      await p.keyboard.press("Enter");
+      await p.waitForTimeout(150);
+      check(await p.$("#ev-pop") === null, "Enter wählt und schließt");
+      check((await p.textContent("#h-now")).trim() === subject.trim(), "gewählter Termin im Bereich „Aufnehmen“");
+      await p.click("#ev-btn");
+      await p.keyboard.press("Escape");
+      check(await p.$("#ev-pop") === null && await p.evaluate(() => document.activeElement.id) === "ev-btn", "Esc schließt, Fokus zurück");
+      await p.evaluate(() => window.__dialog("event", window.__FIX.event_many));
+      await p.waitForSelector("#evd-list");
+      check(await p.$$eval("#evd-list .evc", els => els.length) === 25, "Termin zuordnen: alle 25 Termine");
+      const c2 = await clippedOptions(p, "#overlay .modal-body", ".evc");
+      check(c2.length === 0, `Termin zuordnen: ${c2.join(" | ")}`);
+      const o2 = await overflow(p);
+      check(o2.length === 0, `Termin zuordnen, Überlauf: ${o2.join(" | ")}`);
+      await p.evaluate(() => { document.querySelector("#overlay .modal-body").scrollTop = 0; });
+      const checkedFull = await p.evaluate(() => { const l = document.querySelector(".evc:has(input:checked) .evo-l1"); return l && l.scrollWidth <= l.clientWidth + 1; });
+      check(checkedFull, "gewählter Termin im Dialog ganz lesbar");
+      await p.fill("#evd-q", "krämer");
+      const vis2 = await p.$$eval("#evd-list .evc", els => els.filter(e => !e.hidden).length);
+      check(vis2 === 5, `Dialog-Filter „krämer“: ${vis2} Treffer`);
+      await shot(p, `event-assign_${w}_z${Math.round(zoom * 100)}`);
+      check(p.__errors.length === 0, `Konsole: ${p.__errors.join("; ")}`);
+      await p.context().close();
+    });
+  }
+
+  // recording indicator (own window): no 1-s polling while it is hidden (pre-created or after the recording)
+  await scenario("indicator_polls_only_while_shown", async check => {
+    const ctx = await browser.newContext({ viewport: { width: 380, height: 64 } });
+    const p = await ctx.newPage();
+    p.__errors = [];
+    p.on("pageerror", e => p.__errors.push(e.message));
+    await p.addInitScript({ content: `window.__polls = 0; const st = { recording: { on: true, title: "Jour fixe", elapsed: 5 }, autostop: {} };
+      window.pywebview = { __fake: true, api: { ready: () => Promise.resolve({ state: st, toast: {}, theme: "light", visible: false }),
+        state: () => { window.__polls += 1; return Promise.resolve(st); }, log_js_error: () => Promise.resolve(true) } };
+      setTimeout(() => window.dispatchEvent(new Event("pywebviewready")), 0);` });
+    await p.goto(BASE.replace("index.html", "indicator.html"));
+    await p.waitForTimeout(2300);
+    check(await p.evaluate(() => window.__polls) === 0, "versteckt: keine Abfrage");
+    await p.evaluate(() => window.cr.emit("visible", { on: true }));
+    await p.waitForTimeout(2300);
+    const n = await p.evaluate(() => window.__polls);
+    check(n >= 2, `sichtbar: Abfrage jede Sekunde (${n})`);
+    await p.evaluate(() => window.cr.emit("visible", { on: false }));
+    await p.waitForTimeout(200);
+    const m = await p.evaluate(() => window.__polls);
+    await p.waitForTimeout(2300);
+    check(await p.evaluate(() => window.__polls) === m && !(await p.evaluate(() => window.cr.polling())), "wieder versteckt: Abfrage gestoppt");
+    check(p.__errors.length === 0, `Konsole: ${p.__errors.join("; ")}`);
+    await ctx.close();
+  });
+
+  await scenario("audio_diagnostics_card", async check => {
+    const p = await page(browser, { route: "setup", zoom: 1.5 });
+    await p.click("[data-act=diag][data-live='0']");
+    await p.waitForSelector(".diag-out");
+    check((await p.textContent(".diag-out")).includes("kein PortAudio"), "Stand angezeigt");
+    await p.click("[data-act=diag][data-live='1']");
+    await p.waitForFunction(() => document.querySelector(".diag-out") && document.querySelector(".diag-out").textContent.includes("<< CallRecorder"));
+    const o = await overflow(p);
+    check(o.length === 0, `Überlauf: ${o.join(" | ")}`);
+    check((await calls(p)).some(c => c[0] === "audio_diagnostics" && c[1] === true), "Live-Liste nur auf Klick");
+    await shot(p, "setup-diagnostics_z150");
+    check(p.__errors.length === 0, `Konsole: ${p.__errors.join("; ")}`);
+    await p.context().close();
+  });
+
   // layout matrix: no horizontal overflow, light/dark, 100/125/150 %
   const sizes = [[1366, 768], [1920, 1080]], zooms = [1, 1.25, 1.5];
   for (const [w, hgt] of sizes) for (const zoom of zooms) for (const theme of ["light", "dark"]) {

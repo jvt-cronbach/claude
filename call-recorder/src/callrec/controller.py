@@ -69,6 +69,9 @@ class Controller:
         self.clock = clock
         self.recorder: DualTrackRecorder | None = None
         self.backend: CaptureBackend | None = None
+        # endpoints the auto-stop probes during the running recording (set at the start)
+        self.probe_endpoints: list[str] = []
+        self.teams_endpoint: tuple[str, str] | None = None
         self.current: Recording | None = None
         self._lock = threading.RLock()
         self._starting = False
@@ -84,6 +87,15 @@ class Controller:
     @property
     def is_recording(self) -> bool:
         return self.recorder is not None and self.recorder.is_recording
+
+    @property
+    def audio_busy(self) -> bool:
+        """A recording runs or is being started (PortAudio may legitimately be initialised)."""
+        return self._starting or self.is_recording
+
+    def add_probe_endpoint(self, endpoint_id: str) -> None:
+        if endpoint_id and endpoint_id not in self.probe_endpoints:
+            self.probe_endpoints = [*self.probe_endpoints, endpoint_id]
 
     # -- live state for the main window (cheap reads, any thread) -------
     def elapsed(self) -> float:
@@ -167,39 +179,58 @@ class Controller:
                 "Achtung: Cloud-Ordner",
                 f"Der Aufnahmeordner {root} liegt in OneDrive - Aufnahmen würden in die Cloud synchronisiert.",
             )
+        backend: CaptureBackend | None = None
+        started_ok = False
         try:
-            backend = self.backend_factory()
-            mic, loop = backend.resolve_devices(self.cfg.audio.mic_device, self.cfg.audio.loopback_device)
-        except Exception as exc:
-            log.exception("Audiogeräte nicht verfügbar")
-            self.ui.notify("Aufnahme nicht möglich", f"Audiogeräte nicht verfügbar: {exc}")
-            return False
+            try:
+                backend = self.backend_factory()
+                mic, loop = backend.resolve_devices(self.cfg.audio.mic_device, self.cfg.audio.loopback_device)
+            except Exception as exc:
+                log.exception("Audiogeräte nicht verfügbar")
+                self.ui.notify("Aufnahme nicht möglich", f"Audiogeräte nicht verfügbar: {exc}")
+                return False
 
-        started = self.clock().astimezone()
-        folder = create_recording_folder(root, started, decision.title)
-        rec = Recording(folder)
-        rec.save_meta(
-            new_meta(
-                title=decision.title,
-                event=decision.event,
-                participants=decision.participants,
-                self_person=me,
-                consent=consent,
-                devices={"mic": mic.to_dict(), "loopback": loop.to_dict()},
-                started_at=started,
+            started = self.clock().astimezone()
+            folder = create_recording_folder(root, started, decision.title)
+            rec = Recording(folder)
+            rec.save_meta(
+                new_meta(
+                    title=decision.title,
+                    event=decision.event,
+                    participants=decision.participants,
+                    self_person=me,
+                    consent=consent,
+                    devices={"mic": mic.to_dict(), "loopback": loop.to_dict()},
+                    started_at=started,
+                )
             )
-        )
-        recorder = DualTrackRecorder(
-            backend, folder, mic, loop, self.cfg.audio.gap_threshold_s, self.cfg.audio.frames_per_buffer,
-            silence_dbfs=self.cfg.autostop.silence_dbfs,
-        )
-        try:
-            recorder.start(consent)
-        except Exception as exc:
-            rec.update_meta(["recording", "status"], "failed")
-            backend.close()
-            self.ui.notify("Aufnahme fehlgeschlagen", str(exc))
-            return False
+            recorder = DualTrackRecorder(
+                backend, folder, mic, loop, self.cfg.audio.gap_threshold_s, self.cfg.audio.frames_per_buffer,
+                silence_dbfs=self.cfg.autostop.silence_dbfs,
+            )
+            try:
+                recorder.start(consent)
+            except Exception as exc:
+                rec.update_meta(["recording", "status"], "failed")
+                self.ui.notify("Aufnahme fehlgeschlagen", str(exc))
+                return False
+            started_ok = True
+        finally:
+            if not started_ok and backend is not None:
+                # every early exit (device resolution, folder, meta.json, stream open) releases PortAudio
+                try:
+                    backend.close()
+                except Exception:
+                    log.exception("Audio-Backend ließ sich nicht schließen")
+        self.probe_endpoints = list(getattr(backend, "probe_endpoints", []) or [])
+        self.teams_endpoint = getattr(backend, "teams_endpoint", None)
+        if self.teams_endpoint and self.teams_endpoint[0]:
+            try:  # the idle detection probes this endpoint from now on, too (Teams set to a specific device)
+                from callrec.detection import remembered_endpoints
+
+                remembered_endpoints().remember(*self.teams_endpoint)
+            except Exception:
+                log.debug("Teams-Gerät nicht gemerkt", exc_info=True)
         with self._lock:
             self._session += 1
             self.recorder, self.backend, self.current = recorder, backend, rec
@@ -233,9 +264,14 @@ class Controller:
             self.backend = None
             self._event_end = None
             self._stopped_at = time.monotonic()
-        result = recorder.stop()
-        if backend is not None:
-            backend.close()
+        try:
+            result = recorder.stop()
+        finally:
+            if backend is not None:
+                try:
+                    backend.close()  # always, also when stopping a stream raised
+                except Exception:
+                    log.exception("Audio-Backend ließ sich nicht schließen")
         stopped_at = self.clock().astimezone().isoformat()
         info: dict[str, Any] = {}
         if self.stop_info is not None:
@@ -352,11 +388,21 @@ class Controller:
         if result.unassigned_speakers and self.cfg.ui.open_review_after_processing and "identify" in result.steps_done:
             self.ui.open_review(rec)
 
+    # both streams dead this long (devices removed, PC was asleep): stop cleanly with what was recorded
+    DEVICE_LOST_STOP_S = 10.0
+
     def tick(self) -> list[str]:
         """Periodic health check while recording."""
         if self.recorder is None:
             return []
-        warnings = self.recorder.health_warnings()
+        recorder = self.recorder
+        warnings = recorder.health_warnings()
+        dead = getattr(recorder, "all_streams_dead_s", lambda: 0.0)()
+        if dead >= self.DEVICE_LOST_STOP_S:
+            log.warning("Beide Audio-Streams liefern seit %.0f s nichts - Aufnahme wird beendet", dead)
+            self.stop("device_lost", session=self._session, by="automatic",
+                      detail="Das Aufgenommene bis dahin ist gespeichert; für den Rest bitte neu starten.")
+            return warnings
         for w in warnings:
             self.ui.set_status(w)
             key = w.split(" seit ")[0]

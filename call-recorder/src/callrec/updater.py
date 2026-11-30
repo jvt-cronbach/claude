@@ -320,7 +320,10 @@ def launch_helper(plan: dict[str, Any], popen: Callable[..., Any] = subprocess.P
     shutil.copy2(update_helper.__file__, script)
     plan_file = work / "plan.json"
     plan_file.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
-    kwargs: dict[str, Any] = {"cwd": str(work), "close_fds": True}
+    from callrec.children import child_env
+
+    # marked as this installation's update helper: the leftover check never ends it while it is young
+    kwargs: dict[str, Any] = {"cwd": str(work), "close_fds": True, "env": child_env("update")}
     if sys.platform == "win32":
         kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     else:

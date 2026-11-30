@@ -34,7 +34,8 @@ geschieht nie automatisch.
    (6a. [Claude über die Anthropic-API](#6a-claude-über-die-anthropic-api-cloud))
 7. [Erster Start und Bedienung](#7-erster-start-und-bedienung)
    (7a. [Das Hauptfenster](#7a-das-hauptfenster), 7b. [Automatisches Ende einer Aufnahme](#7b-automatisches-ende-einer-aufnahme),
-   7c. [Nach der Aufnahme](#7c-nach-der-aufnahme), 7d. [Neue Oberfläche (Vorschau)](#7d-neue-oberfläche-vorschau))
+   7c. [Nach der Aufnahme](#7c-nach-der-aufnahme), 7d. [Neue Oberfläche (Vorschau)](#7d-neue-oberfläche-vorschau),
+   7e. [Call-Erkennung: was im Leerlauf abgefragt wird](#7e-call-erkennung-was-callrecorder-im-leerlauf-abfragt--und-was-nicht))
 8. [Sprecher zuordnen und Stimmprofile](#8-sprecher-zuordnen-und-stimmprofile)
 9. [Transkript schrittweise verbessern](#9-transkript-schrittweise-verbessern)
 10. [Zusammenfassung an SharePoint übergeben](#10-zusammenfassung-an-sharepoint-übergeben)
@@ -546,7 +547,7 @@ Häkchen gesetzt ist (Abschnitt 1). Tastenkürzel, Tray-Menü und Startknopf öf
 
 **Erinnerung („Call erkannt“):** Öffnet Teams (`ms-teams.exe` bzw. klassisch `Teams.exe`) eine aktive
 Mikrofon-Sitzung oder beginnt ein Online-Termin, erscheint unten rechts „Call erkannt: <Termin> –
-aufnehmen?“. Im Modus `ask` ist das **die eine Frage**: **„Aufnehmen“** startet sofort mit dem erkannten
+aufnehmen?“ (wie das erkannt wird und was CallRecorder dafür abfragt: Abschnitt 7e). Im Modus `ask` ist das **die eine Frage**: **„Aufnehmen“** startet sofort mit dem erkannten
 Termin und seinen Teilnehmenden (der Hinweis steht im Fenster), „Nicht aufnehmen“ schließt, „Details …“
 öffnet den vollständigen Startdialog. Im Modus `confirm` öffnet „Aufnahme vorbereiten …“ den Dialog mit
 dem Häkchen. Das Fenster nimmt Teams nie den Tastaturfokus, reagiert nicht auf Enter und startet nach
@@ -682,6 +683,45 @@ folgt deshalb dem Windows-App-Modus (*Windows-Einstellungen → Personalisierung
 **Sicherheit:** Die Seiten kommen aus dem Programmordner über einen nur lokal erreichbaren Server
 (127.0.0.1, zufälliger Port, Schlüssel je Sitzung); fremde Inhalte und Navigation sind gesperrt, Links
 öffnen im Browser. Texte aus Aufnahmen, Kalender und Transkripten werden nur als Text angezeigt.
+
+### 7e. Call-Erkennung: was CallRecorder im Leerlauf abfragt – und was nicht
+
+Ohne laufende Aufnahme hält CallRecorder **kein** Audiogerät offen: kein Audio-Stream, keine
+PortAudio-Initialisierung, das eingebaute Mikrofon wird nicht angefasst. Für die Erinnerung „Call erkannt“
+gibt es drei Modi (Einstellungen › Aufnahme-Ende, `detection.mode`; Änderungen wirken sofort):
+
+| Modus | Was im Leerlauf passiert |
+|---|---|
+| `audio` (Standard) | Zuerst nur eine Prozessliste: Läuft kein Teams-Prozess, passiert nichts weiter (nächster Blick nach `idle_interval_s`, Standard 60 s). Läuft Teams, fragt CallRecorder alle `poll_interval_s` (Standard 15 s) bei Windows die Liste der Audio-Sitzungen **eines** Geräts ab: des Windows-Standardgeräts für Kommunikation (z. B. das Headset) – dazu Geräte, auf denen Teams während einer Aufnahme gesehen wurde. Das Standardgerät für Konsole/Multimedia (oft das eingebaute Mikrofonarray) wird nur abgefragt, wenn es selbst das Kommunikationsgerät ist. |
+| `calendar_only` | Keine Audio-Abfrage. Erinnert wird nur, wenn ein Online-Termin aus dem Kalender beginnt. |
+| `off` | Keine Erinnerung (Start per Tastenkürzel, Fenster oder Tray). |
+
+Die Sitzungsabfrage liest nur die Liste der Audio-Sitzungen (Prozess und „aktiv/inaktiv“) – sie öffnet das
+Gerät nicht (kein `IAudioClient`, kein Stream, kein Audio-Effekt des Treibers wird gestartet). Sie pausiert
+während einer Aufnahme und 30 s nach dem Aufwachen aus dem Ruhezustand; ein erkannter Call wird nach 3 s
+ein zweites Mal geprüft, dann erscheint die Erinnerung.
+
+**Grenze des Modus `audio`:** Ist Teams auf ein bestimmtes Mikrofon eingestellt, das **nicht** das
+Windows-Kommunikationsgerät ist (Teams › Einstellungen › Geräte), sieht CallRecorder den Call erst, nachdem
+Teams auf diesem Gerät einmal während einer Aufnahme erkannt wurde – das Gerät wird dann gemerkt
+(`callrec audio-status` zeigt es, `callrec audio-status --forget-endpoints` vergisst es). Die
+Kalender-Erinnerung funktioniert davon unabhängig. Zuverlässig ist: in Windows (Einstellungen › System ›
+Sound › Weitere Soundeinstellungen) das Headset als „Standardkommunikationsgerät“ festlegen.
+
+**Beim Start und in den Einstellungen** werden nur die Namen der Audiogeräte gelesen. PortAudio – das
+beim Initialisieren jedes Gerät kurz öffnet – läuft nur beim Start einer Aufnahme und auf **„Geräte prüfen“**
+in der Einrichtung. Was die App gerade hält und abfragt, zeigt **Einrichtung › Audio-Diagnose** bzw.
+`callrec audio-status` (mit `--live` zusätzlich alle Audiogeräte und ihre Sitzungen, eigene Prozesse markiert).
+
+**Aufräumen:** Ein Wächter prüft im Leerlauf alle 30 s (ohne Audio-Abfrage), dass kein Audiogerät mehr offen
+ist, schließt Übriggebliebenes und meldet es einmal. Bei leerer Verarbeitungs-Warteschlange werden
+übrig gebliebene Arbeitsprozesse (Transkription, Sprechertrennung) beendet; beim Start auch solche einer
+abgestürzten früheren Sitzung derselben Installation (erkannt an einer Markierung in ihrer Umgebung und am
+Programmordner – fremde Python-Prozesse werden nie beendet). Arbeitsprozesse beenden sich außerdem
+selbst, wenn die App weg ist oder sich nicht mehr meldet. Fallen während einer Aufnahme beide Audiogeräte
+aus (getrennt, Ruhezustand), endet die Aufnahme nach 10 s sauber; fällt nur eins aus, läuft die andere Spur
+weiter und die ausgefallene bleibt still (die Spuren bleiben deckungsgleich; ein Ersatzgerät wird nicht
+automatisch geöffnet).
 
 ### 7b. Automatisches Ende einer Aufnahme
 
@@ -1299,7 +1339,8 @@ Umgebung):
 | `purge-voiceprints <Ordner> \| --all` | Stimm-Embeddings in Aufnahmeordnern löschen |
 | `login`, `logout`, `whoami` | Microsoft-Anmeldung |
 | `event [--ics F]` | zeigt den Termin, der jetzt gewählt würde |
-| `devices` | Audiogeräte und aktuelle Auswahl |
+| `devices` | Audiogeräte und aktuelle Auswahl (initialisiert PortAudio = vollständiger Gerätetest) |
+| `audio-status [--live] [--json] [--forget-endpoints]` | Was die laufende App an Audiogeräten hält und abfragt (Modus, abgefragtes Gerät, Anzahl Abfragen, letzte Ergebnisse/Fehler, letztes Aufwachen, Arbeitsprozesse); `--live` listet zusätzlich alle Audiogeräte und Sitzungen (nur lesend); `--forget-endpoints` vergisst gemerkte Teams-Geräte (Abschnitt 7e) |
 | `models [download] [--whisper] [--model M]` | Modelle vorab laden; Whisper mit Fortschritt, Abbruch mit Strg+C, erneuter Aufruf setzt fort. „Fertig.“ erscheint nur, wenn das Modell danach vollständig und offline ladbar ist – sonst Fehlermeldung und Exit-Code ≠ 0 |
 | `models list` | installierte Whisper-Modelle mit Größe, Vollständigkeit und Resten abgebrochener Downloads; `*` = wird verwendet |
 | `models remove <Name> [--yes]` | ein Whisper-Modell löschen (z. B. `large-v3`, wenn nur noch `large-v3-turbo` genutzt wird) |
@@ -1362,6 +1403,8 @@ Wichtige Einstellungen:
 | `handoff.mode` | `folder` | `folder` (OneDrive-Ordner) oder `graph` |
 | `handoff.folder` | leer | synchronisierter SharePoint-Ordner |
 | `detection.teams_processes` | `["ms-teams.exe", "teams.exe"]` | Prozessnamen der Anruf-App für Erinnerung und Gesprächsende (auch von ihnen gestartete Hilfsprozesse) |
+| `detection.enabled` / `mode` | `true` / `audio` | Erinnerung „Call erkannt“: `audio`, `calendar_only` (keine Audio-Abfrage) oder `off` (Abschnitt 7e); wirkt sofort |
+| `detection.poll_interval_s` / `idle_interval_s` | `15` / `60` | Sitzungsabfrage des Kommunikationsgeräts, solange Teams läuft / Prozessprüfung ohne Teams (ohne Audio-Abfrage); ein alter Wert `3` wird als `15` gelesen |
 | `autostop.enabled` | `true` | Gesprächsende automatisch erkennen (Abschnitt 7b) |
 | `autostop.call_app_session` / `session_gone_s` / `session_gone_max_s` | `true` / `20` / `120` | Signal „Anruf-App nutzt das Mikrofon nicht mehr“ (mit stiller Gegenseite / auch wenn etwas spielt) |
 | `autostop.silence_minutes` / `silence_dbfs` / `silence_after_event_end_s` | `3` / `-45` / `60` | Stille auf beiden Spuren; Schwelle; kürzere Stille nach Terminende |
@@ -1535,8 +1578,17 @@ Anruf-App“ suchen bzw. im Task-Manager den Prozessnamen prüfen und `detection
 Einzelfall. Warum eine Aufnahme endete, steht in `meta.json` unter `recording.stop`.
 
 **Keine Teams-Erinnerung.** Das neue Teams heißt `ms-teams.exe`. Im Task-Manager prüfen, wie
-der Prozess bei Ihnen heißt, und `detection.teams_processes` anpassen. Die Erinnerung ist
-nur ein Komfort – Start per Tastenkürzel funktioniert immer.
+der Prozess bei Ihnen heißt, und `detection.teams_processes` anpassen. Telefoniert Teams über ein anderes
+Mikrofon als das Windows-Kommunikationsgerät, erkennt CallRecorder den Call erst nach einer Aufnahme auf
+diesem Gerät (Abschnitt 7e) – oder das Headset in Windows als Standardkommunikationsgerät festlegen.
+`callrec audio-status` zeigt, welches Gerät abgefragt wird und was die letzte Abfrage ergab. Die
+Erinnerung ist nur ein Komfort – Start per Tastenkürzel funktioniert immer.
+
+**Hohe CPU-Last eines Audio-Dienstes (z. B. eines Mikrofon-Effekts des Herstellers) im Leerlauf.**
+CallRecorder öffnet im Leerlauf kein Audiogerät (Abschnitt 7e). Zum Gegenprüfen: Einrichtung ›
+Audio-Diagnose › „Geräte und Sitzungen auflisten“ (bzw. `callrec audio-status --live`) zeigt, welche
+Programme gerade eine aktive Mikrofon-Sitzung haben; CallRecorders eigene Prozesse sind markiert. Mit
+`detection.mode = "calendar_only"` macht CallRecorder im Leerlauf gar keine Audio-Abfrage mehr.
 
 **Falsche oder zu viele Sprecher.** `diarization.cluster_threshold` anpassen (größer =
 weniger Sprecher) oder bei bekannter Anzahl `diarization.num_speakers` setzen, dann
@@ -1600,6 +1652,9 @@ Aufbau (`src/callrec/`):
 | `library.py`, `setupcheck.py`, `hints.py` | Aufnahmeliste mit Stand je Schritt (zwischengespeichert), Umbenennen/Löschen; Einrichtungs-Checkliste; Fehlertexte → nächster Schritt (alles ohne Tk, getestet) |
 | `ui/` | Hauptfenster (`mainwindow.py`, Hilfsfunktionen ohne Tk in `viewmodel.py`), gemeinsame Aktionen für Fenster und Tray (`actions.py`), Tk-Dialoge (inkl. Einstellungen mit Reitern, Übergabe-Vorschau), Overlay, pystray-Tray, App-Verdrahtung |
 | `detect.py`, `hotkey.py` | Erinnerungslogik, großzügiger Abgleich der Anruf-App-Prozesse, globales Tastenkürzel (RegisterHotKey) |
+| `detection.py` | Call-Erkennung im laufenden Programm (Modi, Prozessprüfung vor jeder Audio-Abfrage, nur das Kommunikationsgerät, Ruhezustand, Start/Stopp zur Laufzeit) |
+| `audio/endpoints.py`, `audio/registry.py` | nur lesende Endpunkt-/Sitzungsabfragen ohne `IAudioClient`; Zähler aller Audio-API-Aufrufe, Liste offener PortAudio-Ressourcen mit Erzeugungsort, Leck-Wächter |
+| `children.py`, `housekeeping.py`, `audiodiag.py` | Markierung, Überwachung und Aufräumen der Arbeitsprozesse; periodische Hygiene; Audio-Diagnose (`callrec audio-status`) |
 
 Tests (laufen auch unter Linux/macOS; Windows-spezifisches ist gekapselt):
 

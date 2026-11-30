@@ -812,3 +812,29 @@ body.companion .miniwin { position: fixed; inset: 0; border-radius: var(--r-lg);
 .toast-people { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toast .th { margin: -4px -4px 0 0; }
 body.companion { -webkit-user-select: none; user-select: none; }
+.diag-out { margin-top: var(--s-3); max-height: 420px; overflow: auto; padding: var(--s-3); border-radius: var(--r-md); background: var(--surface-2, var(--surface-hover)); border: 1px solid var(--border); font: 12px/17px ui-monospace, "Cascadia Mono", Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* event picker popover (hero "Anderer Termin"): fixed inside the window, two lines per event, scrollable */
+.menu.evpop { display: flex; flex-direction: column; min-width: 0; max-width: calc(100vw - 24px); padding: var(--s-1) 0; overflow: hidden; z-index: 40; }
+.evpop-head { display: grid; gap: var(--s-2); padding: 0 var(--s-2) var(--s-1); }
+.evpop-head .menu-label { padding: 8px 4px 0; }
+.ev-scroll { list-style: none; margin: 0; padding: 0 var(--s-1); overflow-y: auto; overscroll-behavior: contain; min-height: 0; flex: 1 1 auto; }
+.evo { display: grid; grid-template-columns: 20px minmax(0, 1fr); column-gap: var(--s-2); row-gap: 2px; padding: 8px 10px; border-radius: var(--r-sm); cursor: pointer; color: var(--text); }
+.evo[hidden], .evo-empty[hidden], .evc[hidden] { display: none; }
+.evo:hover, .evo:focus-visible, .evo:focus { background: var(--surface-hover); outline: none; }
+.evo:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
+.evo[aria-selected="true"] { background: var(--accent-subtle); }
+.evo.past { color: var(--text-2); }
+.evo-ic { grid-row: 1 / 3; padding-top: 2px; color: var(--text-2); }
+.evo-l1 { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 20px; }
+.evo-l1 .num { margin-right: 4px; }
+.rcard.evc .evo-l1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.evo:hover .evo-l1, .evo:focus .evo-l1, .evo[aria-selected="true"] .evo-l1,
+.rcard.evc:hover .evo-l1, .rcard.evc:focus-within .evo-l1, .rcard.evc:has(input:checked) .evo-l1 { white-space: normal; overflow-wrap: anywhere; }
+.evo-l2 { display: flex; flex-wrap: wrap; gap: 2px var(--s-2); min-width: 0; color: var(--text-2); font-size: 12px; line-height: 16px; overflow-wrap: anywhere; }
+.evo-empty { padding: 10px; color: var(--text-2); }
+.evpop-manual { display: flex; width: 100%; align-items: center; gap: var(--s-3); padding: 8px 14px; border: 0; background: none; text-align: left; color: var(--text); white-space: normal; }
+.evpop-manual:hover, .evpop-manual:focus-visible { background: var(--surface-hover); }
+/* "Termin zuordnen": the list scrolls inside the dialog, every card wraps */
+.evc .evo-l1 { font-weight: 600; }
+.evc .rd { overflow-wrap: anywhere; }
+.evd-q { position: sticky; top: 0; z-index: 2; margin-bottom: var(--s-3); box-shadow: 0 -8px 0 var(--surface); }

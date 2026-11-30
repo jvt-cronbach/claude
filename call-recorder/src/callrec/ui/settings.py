@@ -370,6 +370,19 @@ class SettingsDialog:
                   "App, Softphone) erkennt CallRecorder das Ende über die Stille. Welche Anruf-App erkannt wurde, steht "
                   "während der Aufnahme im Hauptfenster und im Protokoll.", wraplength=520, foreground="#555").grid(
             row=len(rows) + 2, column=0, columnspan=3, sticky="w", **PAD)
+        r = len(rows) + 3
+        ttk.Separator(t).grid(row=r, column=0, columnspan=3, sticky="we", pady=(8, 4))
+        self.field(t, r + 1, "Laufenden Call erkennen und nachfragen (gilt sofort):", "detection", "enabled")
+        self.field(t, r + 2, "… wie (audio = Teams-Sitzung am Kommunikationsgerät, calendar_only = nur Kalender, "
+                   "off = aus):", "detection", "mode", ["audio", "calendar_only", "off"])
+        self.field(t, r + 3, "… Abfrage alle (s), solange Teams läuft:", "detection", "poll_interval_s")
+        self.field(t, r + 4, "… bei Terminbeginn nachfragen:", "detection", "calendar_reminder")
+        ttk.Label(t, text="Im Leerlauf fragt CallRecorder nie das eingebaute Mikrofon ab: „audio“ prüft nur das "
+                  "Windows-Kommunikationsgerät (z. B. das Headset) und nur, solange Teams läuft; „calendar_only“ "
+                  "benutzt keine Audio-Schnittstelle und erinnert nur bei Online-Terminen. Ist Teams auf ein anderes "
+                  "Mikrofon eingestellt, wird es erst erkannt, nachdem Teams dort einmal während einer Aufnahme "
+                  "gesehen wurde.", wraplength=520, foreground="#555").grid(row=r + 5, column=0, columnspan=3,
+                                                                          sticky="w", **PAD)
 
     def _microsoft(self) -> None:
         t = self._tab("Microsoft-Konto")

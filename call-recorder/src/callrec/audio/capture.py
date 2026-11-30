@@ -206,6 +206,7 @@ class DualTrackRecorder:
         self._writers: dict[str, TrackWriter] = {}
         self.consent: ConsentRecord | None = None
         self._warnings: list[str] = []
+        self._dead_since: dict[int, float] = {}  # stream index -> clock() when first seen inactive
 
     @property
     def is_recording(self) -> bool:
@@ -272,16 +273,33 @@ class DualTrackRecorder:
     # legitimately delivers nothing while nothing is played, so only the mic is watched.
     MIC_STALL_S = 5.0
 
+    def all_streams_dead_s(self) -> float:
+        """Seconds since NO stream delivers anymore (0 = at least one is alive). Updated by
+        :meth:`health_warnings`."""
+        if not self._streams or len(self._dead_since) < len(self._streams):
+            return 0.0
+        return max(0.0, self.clock() - max(self._dead_since.values()))
+
     def health_warnings(self) -> list[str]:
-        """Called periodically while recording; reports dead streams, stalled mic, write errors."""
+        """Called periodically while recording; reports dead streams, stalled mic, write errors.
+
+        A stream that died (device removed, Bluetooth profile switch, PC asleep) is not re-opened:
+        another device or a re-initialised one may run at another sample rate, which one WAV track
+        cannot change mid-file. The other track keeps recording; the dead one is padded with silence
+        at the stop, so both stay aligned."""
         out = []
-        for name, s in zip(("Mikrofon", "Lautsprecher-Loopback"), self._streams, strict=False):
+        now = self.clock()
+        for i, (name, s) in enumerate(zip(("Mikrofon", "Lautsprecher-Loopback"), self._streams, strict=False)):
             try:
                 active = s.is_active()
             except Exception:
                 active = False
             if not active:
-                out.append(f"{name}-Stream ist nicht mehr aktiv (Gerät getrennt?)")
+                self._dead_since.setdefault(i, now)
+                out.append(f"{name}-Stream ist nicht mehr aktiv (Gerät getrennt oder Ruhezustand?) – diese Spur "
+                           "bleibt ab hier still. Zum Weiteraufnehmen beenden und neu starten.")
+            else:
+                self._dead_since.pop(i, None)
         mic_w = self._writers.get("mic")
         if mic_w is not None and self.t0 is not None:
             now = self.clock()
@@ -294,8 +312,8 @@ class DualTrackRecorder:
             if w.stats.errors:
                 out.append(f"Schreibfehler in der Spur {key}: {w.stats.errors[-1]} (Datenträger voll?)")
         for msg in out:
-            base = msg.split(" seit ")[0]
-            if not any(m.split(" seit ")[0] == base for m in self._warnings):
+            base = msg.split(" seit ")[0].split(" – ")[0]
+            if not any(m.split(" seit ")[0].split(" – ")[0] == base for m in self._warnings):
                 self._warnings.append(msg)
         return out
 
