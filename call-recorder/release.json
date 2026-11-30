@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "version": "0.4.2",
-  "commit": "bb5106c824d35ea887fe2cba454b873595b0abd2",
+  "commit": "a48c9798d94efe5f640996f5f37f01d4d347b26b",
   "date": "2026-11-30",
   "notes": [
     "Im Leerlauf fasst CallRecorder das eingebaute Mikrofon nicht mehr an: Die Call-Erkennung fragt nur noch das Windows-Standardgerät für Kommunikation ab (z. B. das Headset) – und nur, solange Teams läuft. Ohne laufendes Teams wird nur noch einmal pro Minute nachgesehen, ob Teams gestartet wurde, ganz ohne Audio-Abfrage.",
