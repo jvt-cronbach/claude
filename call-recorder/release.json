@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "version": "0.4.4",
-  "commit": "1de244ecb0de98cf255b33e6e573524028f472f6",
+  "commit": "912a46ea54794ac1eee26d02cd22c867ddbed0ad",
   "date": "2026-12-09",
   "notes": [
     "Rechner bleibt im Call schnell und kühl: Die Verarbeitung der vorigen Aufnahme rechnete bisher während des nächsten Calls mit 5–8 Kernen weiter (Transkription mit halber Kraft, Sprechertrennung ungebremst). Auf Notebooks teilen sich Prozessor und Grafik ein Strom- und Temperaturbudget – Teams ruckelte, der Rechner wurde heiß.",
