@@ -17,7 +17,7 @@ from typing import Any, Protocol
 from callrec.asr.gpu import AsrPlan, plan_asr
 from callrec.config import TranscriptionConfig
 from callrec.models import AsrResult
-from callrec.speakers.threads import AsrThreads, busy_reason, pc_busy
+from callrec.speakers.threads import AsrThreads, pc_busy
 
 log = logging.getLogger(__name__)
 
@@ -340,12 +340,16 @@ class WhisperSubprocessTranscriber:
         raise TranscriptionError("; ".join(errors))
 
     # -- session (0.4): one worker for the whole recording ------------------------------------------
-    def thread_plan(self, device: str, reserve: int = 0) -> AsrThreads:
+    def thread_plan(self, device: str, reserve: int = 0, gentle: bool = False) -> AsrThreads:
+        """``gentle``: started while a call runs in the gentle mode - one lane with few threads."""
         from callrec.asr.benchmark import load_tuned
         from callrec.speakers.threads import asr_threads, physical_cores
+        from callrec.throttle import GENTLE_THREADS
 
         if device != "cpu":
             return AsrThreads(1, 0, physical_cores(), pc_busy(), "GPU")
+        if gentle and self.cfg.cpu_threads <= 0:
+            return AsrThreads(1, min(GENTLE_THREADS, physical_cores()), physical_cores(), True, "Sparmodus")
         return asr_threads(self.cfg.cpu_threads, self.cfg.parallel_lanes, reserve=reserve, tuned=load_tuned())
 
     def session_job(self, device: str, tracks: dict[str, Path], outs: dict[str, Path], language: dict[str, Any],
@@ -372,59 +376,76 @@ class WhisperSubprocessTranscriber:
     def transcribe_session(
         self, tracks: dict[str, Path], outs: dict[str, Path], *, language: dict[str, Any], work_dir: Path,
         initial_prompt: str = "", hotwords: str = "", progress: ProgressFn = lambda f: None,
-        profile: str | None = None, reserve_threads: int = 0, during_call: str = "reduce",
-        busy: Callable[[], bool] | None = None,
+        profile: str | None = None, reserve_threads: int = 0, during_call: str = "auto",
+        busy: Callable[[], bool] | None = None, unload_after_s: float = 0.0,
+        throttle_fn: Callable[[str], Any] | None = None,
     ) -> SessionResult:
         """Language detection and both tracks in ONE worker process (model loaded once).
 
         ``language``: {"mode": "forced", "decision": ...} or {"mode": "auto", "candidates", ...}.
-        While ``busy()`` (recording/call) only ``plan.busy_lanes`` lanes work, or none with
-        ``during_call="pause"``."""
-        busy = busy or pc_busy
+        While a call/recording runs the worker follows :mod:`callrec.throttle` (``during_call``): no lane
+        (pause), one lane at idle priority in efficiency mode (gentle) or one lane (reduce). A worker
+        paused for ``unload_after_s`` is ended and started again after the call from its checkpoint
+        (finished pieces are not transcribed again). ``busy`` (tests): replaces the call/recording
+        signal; ``throttle_fn(mode)`` replaces :func:`callrec.throttle.current`."""
+        from callrec import throttle as th
+
+        if throttle_fn is None:
+            if busy is not None:
+                def throttle_fn(mode: str, busy: Callable[[], bool] = busy) -> Any:
+                    resolved, rule = th.resolve(mode)
+                    return th.Throttle(resolved if busy() else th.FULL, "Gespräch läuft" if busy() else "", mode,
+                                       resolved, rule)
+            else:
+                throttle_fn = th.current
         errors: list[str] = []
         work_dir.mkdir(parents=True, exist_ok=True)
         log_path = work_dir / "transcription.log"
         job_path, res_path = work_dir / "session_job.json", work_dir / "session_result.json"
+        checkpoint = work_dir / "asr_checkpoint"
         _CANCEL.clear()
         self.last_stats = {}
         for device in self.devices_to_try():
-            for p in (res_path, *outs.values()):
-                if p.exists():
-                    p.unlink()
-            plan = self.thread_plan(device, reserve_threads)
+            unloads = 0
+            while True:
+                for p in (res_path, *outs.values()):
+                    if p.exists():
+                        p.unlink()
+                t_now = throttle_fn(during_call)
+                plan = self.thread_plan(device, reserve_threads, gentle=t_now.action == th.GENTLE)
+                ctl = th.WorkerThrottle(lambda: during_call, lanes=plan.lanes, busy_lanes=plan.busy_lanes,
+                                        unload_after_s=unload_after_s, current_fn=throttle_fn)
+                first = int(ctl.initial().split()[1])
+                job = self.session_job(device, tracks, outs, language, initial_prompt, hotwords, profile, plan, first)
+                job["checkpoint"] = str(checkpoint)
+                job_path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+                cmd = self.command_prefix + ["--session", str(job_path), "--out", str(res_path)]
+                log.info("Starte Transkription (%s, Modell %s, %s, Profil %s)%s", device, job["model"], plan.describe(),
+                         job["decoding"]["profile"], " - Fortsetzung" if unloads else "")
+                output = WorkerOutput(progress)
+                ctl.sent = f"LANES {first}"
 
-            def lanes_now(plan: AsrThreads = plan) -> int:
-                if not busy():
-                    return plan.lanes
-                return 0 if during_call == "pause" else plan.busy_lanes
+                def report(t: Any, output: WorkerOutput = output) -> None:
+                    if t.paused:
+                        output._report(-1.0, f"{th.PAUSED_TEXT} ({t.reason})")
 
-            job = self.session_job(device, tracks, outs, language, initial_prompt, hotwords, profile, plan, lanes_now())
-            job_path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
-            cmd = self.command_prefix + ["--session", str(job_path), "--out", str(res_path)]
-            log.info("Starte Transkription (%s, Modell %s, %s, Profil %s)", device, job["model"], plan.describe(),
-                     job["decoding"]["profile"])
-            output = WorkerOutput(progress)
-            started = time.monotonic()
+                ctl.report = report
+                if t_now.paused:
+                    report(t_now)
+                started = time.monotonic()
+                rc = self._run(cmd, progress, log_path, output, control=ctl.run)
+                if _CANCEL.is_set():
+                    raise TranscriptionCancelled("Transkription abgebrochen.")
+                if ctl.unloaded:  # ended during a long pause: continue after the call from the checkpoint
+                    unloads += 1
+                    def freed(t: Any, output: WorkerOutput = output) -> None:
+                        output._report(-1.0, f"{th.PAUSED_TEXT} ({t.reason}) – Arbeitsspeicher freigegeben")
 
-            def control(proc: Any, first: int = int(job["active_lanes"]), lanes_now: Any = lanes_now,
-                        output: WorkerOutput = output) -> None:
-                sent = first
-                while proc.poll() is None:
-                    time.sleep(CONTROL_POLL_S)
-                    want = lanes_now()
-                    if want != sent and proc.stdin is not None:
-                        from callrec.children import write_line
-
-                        if not write_line(proc, f"LANES {want}"):
-                            return
-                        log.info("Transkription: %s", "pausiert (Gespräch läuft)" if want == 0 else f"{want} Spur(en) aktiv")
-                        if want == 0:
-                            output._report(-1.0, f"pausiert – {busy_reason() or 'Gespräch läuft'}")
-                        sent = want
-
-            rc = self._run(cmd, progress, log_path, output, control=control)
-            if _CANCEL.is_set():
-                raise TranscriptionCancelled("Transkription abgebrochen.")
+                    th.wait_until_allowed(during_call, _CANCEL.is_set, freed, current_fn=throttle_fn)
+                    if _CANCEL.is_set():
+                        raise TranscriptionCancelled("Transkription abgebrochen.")
+                    continue
+                break
             if rc == 0 and res_path.exists() and all(p.exists() for p in outs.values()):
                 res = json.loads(res_path.read_text(encoding="utf-8"))
                 asr = {t: AsrResult.from_dict(json.loads(p.read_text(encoding="utf-8"))) for t, p in outs.items()}
@@ -432,6 +453,9 @@ class WhisperSubprocessTranscriber:
                 stats = {"timing": {**dict(res.get("timing") or {}), "wall_s": round(wall, 2)},
                          "threads": plan.to_dict(), "tracks": dict(res.get("tracks") or {}),
                          "decoding": dict(res.get("decoding") or {}), "pieces": res.get("pieces")}
+                if unloads:
+                    stats["unloaded_during_call"] = unloads
+                    stats["resumed_pieces"] = res.get("resumed_pieces")
                 self.last_stats = stats
                 return SessionResult(asr, dict(res.get("language_detection") or {}), stats)
             msg = f"Transkription auf {device.upper()} fehlgeschlagen (Exit-Code {rc}), Details: {log_path}"

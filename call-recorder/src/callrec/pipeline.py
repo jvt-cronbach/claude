@@ -223,18 +223,18 @@ class Pipeline:
         return measured if measured is not None else physical_cores() >= PARALLEL_MIN_CORES
 
     def _wait_while_busy(self, progress: ProgressFn, step: str) -> None:
-        """processing.during_call = "pause": wait before a stage while a recording/call runs."""
-        if self.cfg.processing.during_call != "pause":
-            return
-        import time
+        """While a call/recording runs and :mod:`callrec.throttle` says pause (``processing.during_call``
+        "pause", or "auto" on a notebook): wait before a stage - no worker is started meanwhile."""
+        from callrec import throttle
 
-        from callrec.speakers.threads import busy_reason, pc_busy
-
-        while pc_busy():
-            progress(step, -1.0, f"pausiert – {busy_reason()}")
+        def waiting(t: Any) -> None:
+            progress(step, -1.0, f"{throttle.PAUSED_TEXT} ({t.reason})")
             if self._should_cancel():
                 raise ProcessingCancelled()
-            time.sleep(PAUSE_POLL_S)
+
+        throttle.wait_until_allowed(self.cfg.processing.during_call, self._should_cancel, waiting, PAUSE_POLL_S)
+        if self._should_cancel():
+            raise ProcessingCancelled()
 
     def render_settings(self) -> dict[str, Any]:
         import dataclasses
@@ -474,7 +474,8 @@ class Pipeline:
         res = transcriber.transcribe_session(
             tracks, {t: rec.asr_path(t) for t in tracks}, language=spec, work_dir=rec.data_dir,
             initial_prompt=prompt, hotwords=hotwords, progress=session_progress, profile=self._profile,
-            reserve_threads=reserve, during_call=self.cfg.processing.during_call)
+            reserve_threads=reserve, during_call=self.cfg.processing.during_call,
+            unload_after_s=self.cfg.processing.unload_after_minutes * 60.0)
         decision = dict(res.decision or {})
         result.language_note = str(decision.get("reason") or "")
         log.info("Sprache %s: %s", rec.folder.name, result.language_note)
@@ -779,7 +780,8 @@ class Pipeline:
             err = box["error"]
             if is_cancellation(err) or self._should_cancel() or not isinstance(err, Exception):
                 raise err
-            # e.g. out of memory next to the Whisper worker: once more on its own, as in 0.3
+            # e.g. out of memory next to the Whisper worker: once more on its own, as in 0.3 (0.4.4: or ended
+            # during a long call to free its memory - then it runs again once the call is over)
             log.warning("Parallele Sprechertrennung fehlgeschlagen (%s) - neuer Versuch allein", err)
             box = None
         if box is not None:
@@ -787,8 +789,20 @@ class Pipeline:
             parallel = True
         else:
             assert self.c.speaker_worker is not None
-            raw = self.c.speaker_worker(fa.remote, effective_threads(self.cfg.diarization.num_threads), rec.data_dir,
-                                        lambda f: progress(0.9 * f, "Sprechertrennung"))
+            from callrec import throttle
+
+            while True:  # a worker ended during a long call (memory freed) runs again after it
+                self._wait_while_busy(lambda s, f, m: progress(f, m), "diarize")
+                t = throttle.current(self.cfg.processing.during_call)
+                threads = effective_threads(self.cfg.diarization.num_threads)
+                if t.action == throttle.GENTLE and self.cfg.diarization.num_threads <= 0:
+                    threads = min(threads, throttle.GENTLE_THREADS)
+                try:
+                    raw = self.c.speaker_worker(fa.remote, threads, rec.data_dir,
+                                                lambda f: progress(0.9 * f, "Sprechertrennung"))
+                    break
+                except throttle.WorkerUnloaded:
+                    log.info("Sprechertrennung während des Calls beendet - läuft nach dem Call erneut")
             parallel = False
         timing: dict[str, Any] = {**dict(raw.get("timing") or {}), "parallel": parallel}
         if box is not None:

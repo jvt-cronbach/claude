@@ -162,10 +162,16 @@ PAGES: tuple[Page, ...] = (
         Field("transcription", "use_participant_names_as_prompt", "Namen der Teilnehmenden als Hinweis nutzen"),
         Field("transcription", "use_glossary", "Glossar als Hinweis nutzen"),
         Field("transcription", "initial_prompt", "Zusätzlicher Kontext", "Ein Satz zum Thema hilft bei Fachbegriffen."),
-        Field("processing", "during_call", "Während eines Anrufs oder einer Aufnahme", "Die Verarbeitung läuft "
-              "immer mit niedriger Priorität.", "radio",
-              _c(("reduce", "Langsamer weiterrechnen – etwa die Hälfte der Kerne bleibt für das Gespräch frei"),
-                 ("pause", "Anhalten – weiter, sobald das Gespräch vorbei ist"))),
+        Field("processing", "during_call", "Während eines Anrufs oder einer Aufnahme", "Hintergrundrechnen und ein "
+              "Videocall teilen sich auf Notebooks Strom- und Temperaturbudget – auch mit niedriger Priorität wird "
+              "dann alles langsamer. „Trotzdem jetzt verarbeiten“ in der Statuszeile hebt die Pause für den laufenden "
+              "Call auf.", "radio",
+              _c(("auto", "Automatisch – auf Notebooks anhalten, auf PCs ohne Akku im Sparmodus weiterrechnen"),
+                 ("pause", "Anhalten – weiter, sobald das Gespräch vorbei ist"),
+                 ("gentle", "Sparmodus – eine Spur, niedrigste Priorität, Windows-Effizienzmodus"),
+                 ("reduce", "Halbe Kraft – etwa die Hälfte der Kerne (wie bis 0.4.3)"))),
+        Field("processing", "unload_after_minutes", "Pausierte Verarbeitung nach … Minuten aus dem Speicher nehmen",
+              "Gibt etwa 1,6 GB frei; nach dem Call geht es an derselben Stelle weiter (0 = nie).", adv=True),
         Field("processing", "parallel_diarization", "Sprechertrennung gleichzeitig mit der Transkription", "„Automatisch“: "
               "nach der Messung („Geschwindigkeit messen“), ohne Messung ab 6 Prozessorkernen.", "select",
               _c(("auto", "Automatisch"), ("on", "Immer gleichzeitig"), ("off", "Immer danach"))),

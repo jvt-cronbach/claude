@@ -371,7 +371,7 @@ def test_run_session_detects_the_language_itself(tmp_path: Path, monkeypatch):
                "measured": 3, "planned": 6}
     calls: list[tuple] = []
 
-    def fake_detect(model, samples, chunks, windows, candidates, early_stop, min_speech_s):
+    def fake_detect(model, samples, chunks, windows, candidates, early_stop, min_speech_s, gate=None):
         calls.append((windows, early_stop))
         return english
 

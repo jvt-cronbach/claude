@@ -16,12 +16,23 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+# PAUSE / RESUME from the parent (0.4.4: a call runs, see callrec.throttle). sherpa-onnx calls the progress
+# callback every few hundred milliseconds from inside the computation; blocking there stops it.
+RUNNING = threading.Event()
+RUNNING.set()
+
+
+def wait_if_paused() -> None:
+    while not RUNNING.wait(1.0):
+        pass
 
 
 def run_job(job: dict[str, Any], emit: Callable[[str], None] = lambda line: print(line, flush=True),
@@ -49,12 +60,18 @@ def run_job(job: dict[str, Any], emit: Callable[[str], None] = lambda line: prin
                                    min_duration_on=float(job.get("min_duration_on", 0.3)),
                                    min_duration_off=float(job.get("min_duration_off", 0.5)), num_threads=threads)
     t2 = time.monotonic()
-    turns = d.diarize(samples, sr, lambda f: emit(f"PROGRESS {0.9 * f:.4f}"))
+    def on_progress(f: float) -> None:
+        emit(f"PROGRESS {0.9 * f:.4f}")
+        wait_if_paused()
+
+    wait_if_paused()
+    turns = d.diarize(samples, sr, on_progress)
     t3 = time.monotonic()
     timing.update(load_s=round(t2 - t1, 2), diarize_s=round(t3 - t2, 2))
     if turns:
         e = embedder or SherpaEmbedder(Path(job["embedding"]), str(job.get("embedding_id", "")), threads)
         emit("PROGRESS 0.92")
+        wait_if_paused()
         embs = speaker_embeddings(turns, samples, sr, e)
         out["embeddings"] = {k: [float(x) for x in np.asarray(v).reshape(-1)] for k, v in embs.items()}
         out["model_id"] = str(getattr(e, "model_id", job.get("embedding_id", "")))
@@ -68,7 +85,6 @@ def watch_parent(stream: Any, on_gone: Callable[[], None] | None = None) -> Any:
     """The parent holds our stdin open while it waits; its end means the app is gone (killed, crashed,
     updater): stop instead of running on for minutes as an orphan next to the restarted app."""
     import os
-    import threading
 
     def gone() -> None:
         print("App beendet - Sprechertrennung wird beendet", file=sys.stderr, flush=True)
@@ -82,11 +98,17 @@ def watch_parent(stream: Any, on_gone: Callable[[], None] | None = None) -> Any:
 
     def run() -> None:
         try:
-            for _line in stream:
+            for line in stream:
                 if guard is not None:
                     guard.beat()
+                cmd = line.strip()
+                if cmd == "PAUSE":
+                    RUNNING.clear()
+                elif cmd == "RESUME":
+                    RUNNING.set()
         except (OSError, ValueError):
             pass
+        RUNNING.set()
         (on_gone or gone)()
 
     t = threading.Thread(target=run, name="watch-parent", daemon=True)
@@ -121,8 +143,13 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def run_in_child(job: dict[str, Any], work_dir: Path, progress: Callable[[float], None] = lambda f: None,
-                 command_prefix: list[str] | None = None, role: str | None = None) -> dict[str, Any]:
-    """Parent side: run the job in ``python -m callrec.speakers.worker`` and return its result."""
+                 command_prefix: list[str] | None = None, role: str | None = None,
+                 throttle: Any = None) -> dict[str, Any]:
+    """Parent side: run the job in ``python -m callrec.speakers.worker`` and return its result.
+
+    ``throttle``: a :class:`callrec.throttle.WorkerThrottle` (kind "pause") that pauses the worker and
+    lowers its priority while a call runs; a worker it ended for a long pause raises
+    :class:`callrec.throttle.WorkerUnloaded` (the caller runs it again after the call)."""
     from callrec.asr.transcriber import (
         _CANCEL,
         TranscriptionCancelled,
@@ -150,9 +177,14 @@ def run_in_child(job: dict[str, Any], work_dir: Path, progress: Callable[[float]
                 pass
 
     # control: stdin stays open (a pipe) while we wait - the worker ends when it closes (see watch_parent)
-    rc = run_child(cmd, work_dir / "diarize.log", feed, control=lambda proc: None, role=role)
+    control = throttle.run if throttle is not None else (lambda proc: None)
+    rc = run_child(cmd, work_dir / "diarize.log", feed, control=control, role=role)
     if _CANCEL.is_set():
         raise TranscriptionCancelled("Verarbeitung abgebrochen.")
+    if throttle is not None and throttle.unloaded:
+        from callrec.throttle import WorkerUnloaded
+
+        raise WorkerUnloaded("Sprechertrennung während eines langen Calls aus dem Speicher genommen")
     if rc != 0 or not out_path.exists():
         raise TranscriptionError(f"Sprechertrennung fehlgeschlagen (Exit-Code {rc}), Details: {work_dir / 'diarize.log'}")
     return dict(json.loads(out_path.read_text(encoding="utf-8")))

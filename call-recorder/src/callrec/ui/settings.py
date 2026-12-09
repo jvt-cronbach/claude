@@ -430,8 +430,8 @@ class SettingsDialog:
         self.vars[("transcription", "profile")].trace_add("write", lambda *a: self._show_profile())
         self._show_profile()
         n = len(rows)
-        self.field(t, n, "Während eines Anrufs/einer Aufnahme (reduce = langsamer weiter, pause = anhalten):",
-                   "processing", "during_call", ["reduce", "pause"])
+        self.field(t, n, "Während eines Anrufs/einer Aufnahme (auto, pause = anhalten, gentle = Sparmodus, reduce = halbe Kraft):",
+                   "processing", "during_call", ["auto", "pause", "gentle", "reduce"])
         self.field(t, n + 1, "Sprechertrennung gleichzeitig (auto, on, off):", "processing", "parallel_diarization",
                    ["auto", "on", "off"])
         rows = rows + [("", "", None), ("", "", None)]

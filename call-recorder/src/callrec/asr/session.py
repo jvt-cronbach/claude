@@ -19,9 +19,10 @@ parent writes ``LANES <n>`` to the worker's stdin (0 = pause after the current p
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -108,6 +109,7 @@ class LaneGate:
         self._active = lanes if active is None else max(0, min(lanes, active))
         self._cond = threading.Condition()
         self.closed = False
+        self._busy = 0
 
     @property
     def active(self) -> int:
@@ -133,6 +135,26 @@ class LaneGate:
         with self._cond:
             self.closed = True
             self._cond.notify_all()
+
+    def hold(self, lane: int) -> None:
+        """Between two decoded windows of a piece (0.4.4): a lane that was switched off stops HERE, not
+        only before its next piece (a piece is up to 10 min of speech - minutes of full load)."""
+        if lane >= self._active and not self.closed:
+            self.wait_turn(lane)
+
+    @contextlib.contextmanager
+    def slot(self) -> Iterator[None]:
+        """At most ``active`` holders at a time (the language detection's windows; 0 = wait)."""
+        with self._cond:
+            while not self.closed and self._busy >= self._active:
+                self._cond.wait(1.0)
+            self._busy += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._busy -= 1
+                self._cond.notify_all()
 
 
 def read_control(stream: Iterable[str], gate: LaneGate, on_eof: Callable[[], None] | None = None) -> None:
@@ -198,7 +220,7 @@ def _original_time(offset_samples: int, chunks: list[dict[str, Any]]) -> float:
 
 def detect_windows(model: Any, samples: Any, chunks: list[dict[str, Any]], windows: int,
                    candidates: list[str] | None = None, early_stop: bool = False,
-                   min_speech_s: float = 20.0) -> dict[str, Any]:
+                   min_speech_s: float = 20.0, gate: LaneGate | None = None) -> dict[str, Any]:
     """Language probabilities of up to ``windows`` 30-s speech windows spread over the track.
 
     Same building blocks as WhisperModel.detect_language in faster-whisper 1.2.1 (feature
@@ -222,9 +244,10 @@ def detect_windows(model: Any, samples: Any, chunks: list[dict[str, Any]], windo
     for idx in window_order(len(starts)):
         start = starts[idx]
         seg = speech[start:start + n]
-        features = fe(seg)
-        enc = model.encode(pad_or_trim(features[..., : fe.nb_max_frames]))
-        results = model.model.detect_language(enc)[0]
+        with gate.slot() if gate is not None else contextlib.nullcontext():  # paused during a call (0.4.4)
+            features = fe(seg)
+            enc = model.encode(pad_or_trim(features[..., : fe.nb_max_frames]))
+            results = model.model.detect_language(enc)[0]
         probs = {tok[2:-2]: float(p) for tok, p in results}
         top = results[0][0][2:-2] if results else ""
         out.append({"start": round(_original_time(start, chunks), 1), "speech_s": round(len(seg) / SR, 1),
@@ -255,7 +278,8 @@ def segment_dict(seg: Any) -> dict[str, Any]:
 
 
 def transcribe_piece(engine: Any, samples: Any, piece: Piece, language: str | None, options: dict[str, Any],
-                     batched: bool, on_segment: Callable[[float], None] = lambda f: None) -> list[dict[str, Any]]:
+                     batched: bool, on_segment: Callable[[float], None] = lambda f: None,
+                     between: Callable[[], None] = lambda: None) -> list[dict[str, Any]]:
     """Transcribe one piece exactly like faster-whisper's VAD path and return original-time segments.
 
     ``engine``: WhisperModel (sequential) or BatchedInferencePipeline (``batched``)."""
@@ -270,7 +294,10 @@ def transcribe_piece(engine: Any, samples: Any, piece: Piece, language: str | No
         segments, _info = engine.transcribe(audio, language=language, vad_filter=False, **options)
     s0, s1 = piece.span
     out: list[dict[str, Any]] = []
+    # ``segments`` is lazy: faster-whisper decodes the next window (batch) only when it is asked for -
+    # ``between`` (a pause during a call) therefore stops the computation itself
     for seg in restore_speech_timestamps(segments, piece.chunks, SR):
+        between()
         if not seg.text.strip() and not seg.words:
             continue
         d = segment_dict(seg)
@@ -319,10 +346,11 @@ class TrackState:
     lane_s: float = 0.0  # summed lane time spent on this track
     decode_s: float = 0.0
     vad_s: float = 0.0
+    done_duration: float = 0.0  # resumed from a checkpoint with nothing left to do: not decoded again
 
     @property
     def duration(self) -> float:
-        return 0.0 if self.samples is None else len(self.samples) / SR
+        return self.done_duration if self.samples is None else len(self.samples) / SR
 
     @property
     def speech_s(self) -> float:
@@ -363,3 +391,105 @@ def run_lanes(pieces: list[Piece], lanes: int, gate: LaneGate, work: Callable[[i
         t.join()
     if errors:
         raise errors[0]
+
+
+# -- checkpoint (0.4.4): a worker ended during a long pause continues where it stopped -----------------
+class Checkpoint:
+    """``<work_dir>/asr_checkpoint``: the plan (VAD chunks, durations, language decision, pieces) and one
+    file per finished piece. Valid only for the same audio files (size, mtime), model, compute type,
+    decoding profile, options and language request - otherwise it is discarded and started afresh."""
+
+    PLAN = "plan.json"
+
+    def __init__(self, folder: Any, signature: str) -> None:
+        from pathlib import Path
+
+        self.folder = Path(folder)
+        self.signature = signature
+
+    @classmethod
+    def open(cls, job: dict[str, Any]) -> Checkpoint | None:
+        folder = job.get("checkpoint")
+        if not folder:
+            return None
+        return cls(folder, signature(job))
+
+    def load(self) -> ResumePlan | None:
+        import json
+
+        p = self.folder / self.PLAN
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if data.get("signature") != self.signature:
+            self.remove()
+            return None
+        pieces = [Piece(str(t), [dict(c) for c in ch], int(i)) for t, i, ch in data.get("pieces") or []]
+        done: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        for piece in pieces:
+            f = self.folder / self._piece_name(piece)
+            try:
+                done[(piece.track, piece.index)] = list(json.loads(f.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                continue
+        return ResumePlan({str(k): [dict(c) for c in v] for k, v in (data.get("chunks") or {}).items()},
+                          {str(k): float(v) for k, v in (data.get("durations") or {}).items()},
+                          dict(data.get("decision") or {}), pieces, done)
+
+    @staticmethod
+    def _piece_name(piece: Piece) -> str:
+        return f"piece_{piece.track}_{piece.index}.json"
+
+    def _write(self, name: str, data: Any) -> None:
+        import json
+
+        self.folder.mkdir(parents=True, exist_ok=True)
+        tmp = self.folder / (name + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.folder / name)
+
+    def save_plan(self, chunks: dict[str, list[dict[str, int]]], durations: dict[str, float],
+                  decision: dict[str, Any], pieces: list[Piece]) -> None:
+        self.remove()
+        self._write(self.PLAN, {"signature": self.signature, "chunks": chunks, "durations": durations,
+                                "decision": decision,
+                                "pieces": [[p.track, p.index, p.chunks] for p in pieces]})
+
+    def save_piece(self, piece: Piece, segments: list[dict[str, Any]]) -> None:
+        self._write(self._piece_name(piece), segments)
+
+    def remove(self) -> None:
+        import shutil
+
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+
+@dataclass
+class ResumePlan:
+    chunks: dict[str, list[dict[str, int]]]
+    durations: dict[str, float]
+    decision: dict[str, Any]
+    pieces: list[Piece]
+    done: dict[tuple[str, int], list[dict[str, Any]]]
+
+    def remaining(self, track: str) -> list[Piece]:
+        return [p for p in self.pieces if p.track == track and (p.track, p.index) not in self.done]
+
+
+def signature(job: dict[str, Any]) -> str:
+    import hashlib
+    import json
+    import os
+
+    files = {}
+    for name, spec in sorted((job.get("tracks") or {}).items()):
+        try:
+            st = os.stat(str(spec["audio"]))
+            files[name] = [str(spec["audio"]), st.st_size, int(st.st_mtime)]
+        except OSError:
+            files[name] = [str(spec["audio"]), -1, -1]
+    key = {"files": files, "model": job.get("model"), "device": job.get("device"),
+           "compute_type": job.get("compute_type"), "decoding": job.get("decoding"), "options": job.get("options"),
+           "language": job.get("language"), "vad_filter": job.get("vad_filter", True)}
+    return hashlib.sha256(json.dumps(key, sort_keys=True, default=str).encode("utf-8")).hexdigest()

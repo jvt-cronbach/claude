@@ -26,6 +26,7 @@ def set_recording_active(active: bool) -> None:
         _recording.set()
     else:
         _recording.clear()
+    _changed()
 
 
 def recording_active() -> bool:
@@ -34,10 +35,19 @@ def recording_active() -> bool:
 
 def set_call_active(active: bool) -> None:
     """Called by the call detection: the call app (Teams) holds the microphone."""
+    if active == _call.is_set():
+        return
     if active:
         _call.set()
     else:
         _call.clear()
+    _changed()
+
+
+def _changed() -> None:
+    from callrec.throttle import busy_changed
+
+    busy_changed(pc_busy())
 
 
 def call_active() -> bool:
@@ -70,7 +80,8 @@ def physical_cores() -> int:
 
 def auto_threads(cores: int | None = None, recording: bool | None = None) -> int:
     cores = physical_cores() if cores is None else max(1, int(cores))
-    rec = recording_active() if recording is None else recording
+    # 0.4.4: a Teams call without a recording counts, too (up to 0.4.3 only a recording did)
+    rec = pc_busy() if recording is None else recording
     if rec:
         return max(1, min(MAX_THREADS // 2, cores // 2 - 1))
     return max(1, min(MAX_THREADS, cores - 1))

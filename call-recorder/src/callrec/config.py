@@ -273,10 +273,13 @@ class ProcessingConfig:
     default_summary: bool = True
     default_handoff: bool = True  # pre-ticks the hand-over box in the question (still the user's click)
     handoff_without_asking: bool = False  # only with after_recording = "full"
-    # while a recording or a Teams call is running: "reduce" = processing goes on with about half
-    # of the cores (and below-normal priority, as always); "pause" = waits between two stages and
-    # between two parts of the transcription until the call is over
-    during_call: str = "reduce"
+    # while a recording or a Teams call is running (see callrec.throttle): "auto" = "pause" on a PC
+    # with a battery (notebook), "gentle" without; "pause" = nothing is computed until the call is
+    # over; "gentle" = one lane, idle priority and Windows efficiency mode; "reduce" = up to 0.4.3
+    # (about half of the cores at below-normal priority)
+    during_call: str = "auto"
+    # a worker paused this long is ended (frees ~1.6 GB); it continues after the call where it stopped
+    unload_after_minutes: float = 15.0
     # speaker separation at the same time as the transcription (in its own process, 2 threads):
     # "auto" = when the benchmark measured it to be faster, without benchmark from 6 physical cores
     parallel_diarization: str = "auto"
@@ -454,8 +457,10 @@ class Config:
             raise ConfigError("transcription.profile muss 'schnell', 'ausgewogen', 'genau' oder 'eigene' sein")
         if not 0 <= self.transcription.cpu_threads <= 256 or not 0 <= self.transcription.parallel_lanes <= 8:
             raise ConfigError("transcription.cpu_threads muss zwischen 0 und 256, parallel_lanes zwischen 0 und 8 liegen")
-        if self.processing.during_call not in ("reduce", "pause"):
-            raise ConfigError("processing.during_call muss 'reduce' oder 'pause' sein")
+        if self.processing.during_call not in ("auto", "pause", "gentle", "reduce"):
+            raise ConfigError("processing.during_call muss 'auto', 'pause', 'gentle' oder 'reduce' sein")
+        if self.processing.unload_after_minutes < 0:
+            raise ConfigError("processing.unload_after_minutes darf nicht negativ sein")
         if self.processing.parallel_diarization not in ("auto", "on", "off"):
             raise ConfigError("processing.parallel_diarization muss 'auto', 'on' oder 'off' sein")
         if self.transcription.beam_size < 1:
@@ -915,6 +920,10 @@ def load_config(path: Path | None = None, preset: str | None = None) -> Config:
                 speakers_migrated = migrate_speaker_defaults_file(path)
             except (OSError, ValueError):
                 log.warning("config.toml: Sprechererkennung nicht auf die Werte von 0.4.1 umgestellt", exc_info=True)
+        if isinstance(pr, dict) and pr.get("during_call") == "reduce" and "unload_after_minutes" not in pr:
+            # "reduce" was the template default up to 0.4.3 (written into every config.toml), not a choice
+            pr["during_call"] = "auto"
+            log.info("processing.during_call = \"reduce\" (alter Standardwert) -> \"auto\"")
         de = data.get("detection")
         if isinstance(de, dict) and "mode" not in de and de.get("poll_interval_s") == 3.0:
             # 3.0 was the template default up to 0.4.1 (written into every config.toml), not a choice
@@ -1234,9 +1243,14 @@ default_summary = true
 default_handoff = true
 # nur bei after_recording = "full": Zusammenfassung ohne Rückfrage an SharePoint übergeben
 handoff_without_asking = false
-# während einer Aufnahme oder eines Teams-Anrufs: "reduce" = mit etwa der Hälfte der Kerne weiterrechnen,
-# "pause" = zwischen zwei Schritten warten, bis das Gespräch vorbei ist
-during_call = "reduce"
+# während einer Aufnahme oder eines Teams-Anrufs: "auto" = auf Notebooks (Akku vorhanden) pausieren,
+# auf PCs ohne Akku gedrosselt weiterrechnen; "pause" = nichts rechnen, bis das Gespräch vorbei ist;
+# "gentle" = eine Spur, niedrigste Priorität, Windows-Effizienzmodus; "reduce" = wie bis 0.4.3
+# (etwa die Hälfte der Kerne)
+during_call = "auto"
+# ein so lange pausierter Arbeitsprozess wird beendet (gibt ~1,6 GB frei) und macht nach dem Call
+# an derselben Stelle weiter (Minuten, 0 = nie)
+unload_after_minutes = 15
 # Sprechertrennung gleichzeitig mit der Transkription: "auto" (nach Messung bzw. ab 6 Kernen), "on", "off"
 parallel_diarization = "auto"
 

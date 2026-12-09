@@ -307,7 +307,7 @@ def _vad_chunks(samples: Any, vad: dict[str, Any] | None) -> list[dict[str, int]
     return [{"start": int(c["start"]), "end": int(c["end"])} for c in get_speech_timestamps(samples, VadOptions(**vad))]
 
 
-def _decide(job: dict[str, Any], model: Any, tracks: dict[str, Any], lanes: int) -> dict[str, Any]:
+def _decide(job: dict[str, Any], model: Any, tracks: dict[str, Any], lanes: int, gate: Any = None) -> dict[str, Any]:
     """Language decision of the session (forced by the parent, or detected here)."""
     from concurrent.futures import ThreadPoolExecutor
 
@@ -328,7 +328,7 @@ def _decide(job: dict[str, Any], model: Any, tracks: dict[str, Any], lanes: int)
         def one(name: str) -> tuple[str, dict[str, Any]]:
             st = tracks[name]
             return name, detect_windows(model, st.samples, st.chunks, int(spec.get("windows", 6)), candidates,
-                                        bool(spec.get("early_stop")), float(spec.get("min_speech_s", 20.0)))
+                                        bool(spec.get("early_stop")), float(spec.get("min_speech_s", 20.0)), gate)
 
         with ThreadPoolExecutor(max_workers=max(1, min(lanes, len(names)))) as ex:
             measured = dict(ex.map(one, names))
@@ -345,7 +345,14 @@ def _decide(job: dict[str, Any], model: Any, tracks: dict[str, Any], lanes: int)
 
 def run_session(job: dict[str, Any], gate: Any = None, model_factory: Any = None) -> dict[str, Any]:
     """The whole transcription of one recording (see :mod:`callrec.asr.session`)."""
-    from callrec.asr.session import LaneGate, TrackState, decoding_kwargs, plan_pieces, transcribe_piece
+    from callrec.asr.session import (
+        Checkpoint,
+        LaneGate,
+        TrackState,
+        decoding_kwargs,
+        plan_pieces,
+        transcribe_piece,
+    )
 
     device = str(job.get("device") or "cpu")
     if device == "cuda":
@@ -376,17 +383,24 @@ def run_session(job: dict[str, Any], gate: Any = None, model_factory: Any = None
     batched = bool(dec.get("batched")) and vad is not None
     if bool(dec.get("batched")) and not batched:
         dec = {**dec, "batched": False, "batched_off": "VAD ausgeschaltet"}
+    ckpt = Checkpoint.open(job)
+    plan = ckpt.load() if ckpt is not None else None
     tracks: dict[str, TrackState] = {}
     for name, spec in (job.get("tracks") or {}).items():
         st = TrackState(name, str(spec["audio"]))
+        if plan is not None and not plan.remaining(name):  # every piece of this track is done: no decoding
+            st.chunks = plan.chunks[name]
+            st.done_duration = plan.durations.get(name, 0.0)
+            tracks[name] = st
+            continue
         t0 = time.monotonic()
         st.samples = _decode_track(st.audio)
         st.decode_s = time.monotonic() - t0
         t0 = time.monotonic()
-        st.chunks = _vad_chunks(st.samples, vad)
+        st.chunks = plan.chunks[name] if plan is not None else _vad_chunks(st.samples, vad)
         st.vad_s = time.monotonic() - t0
         tracks[name] = st
-    decision = _decide(job, model, tracks, lanes)
+    decision = plan.decision if plan is not None else _decide(job, model, tracks, lanes, gate)
     langs = {t: str(((decision.get("tracks") or {}).get(t) or {}).get("language") or "") or None for t in tracks}
     emit_safe(f"STAGE transcribe {timing['load_s']:.2f}")
     opts = dict(job.get("options") or {})
@@ -398,13 +412,22 @@ def run_session(job: dict[str, Any], gate: Any = None, model_factory: Any = None
         engines = [BatchedInferencePipeline(model) for _ in range(lanes)]
     else:
         engines = [model] * lanes
-    pieces = plan_pieces({t: st.chunks for t, st in tracks.items()}, lanes)
-    total_speech = sum(p.speech_s for p in pieces) or 1.0
-    done = [0.0]
+    if plan is not None:
+        all_pieces = plan.pieces
+        log_resume = f"Fortsetzung: {len(plan.done)} von {len(all_pieces)} Teilen waren schon fertig"
+        print(log_resume, file=sys.stderr, flush=True)
+    else:
+        all_pieces = plan_pieces({t: st.chunks for t, st in tracks.items()}, lanes)
+        if ckpt is not None:
+            ckpt.save_plan({t: st.chunks for t, st in tracks.items()},
+                           {t: st.duration for t, st in tracks.items()}, decision, all_pieces)
+    total_speech = sum(p.speech_s for p in all_pieces) or 1.0
     import threading
 
     lock = threading.Lock()
-    results: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    results: dict[tuple[str, int], list[dict[str, Any]]] = dict(plan.done) if plan is not None else {}
+    pieces = [p for p in all_pieces if (p.track, p.index) not in results]
+    done = [sum(p.speech_s for p in all_pieces if (p.track, p.index) in results)]
 
     def work(lane: int, piece: Any) -> float:
         t0 = time.monotonic()
@@ -415,8 +438,10 @@ def run_session(job: dict[str, Any], gate: Any = None, model_factory: Any = None
                 emit_safe(f"PROGRESS {min(1.0, (done[0] + f * base) / total_speech):.4f}")
 
         segs = transcribe_piece(engines[lane], tracks[piece.track].samples, piece, langs.get(piece.track), kwargs,
-                                batched, on_segment)
+                                batched, on_segment, lambda: gate.hold(lane))
         dt = time.monotonic() - t0
+        if ckpt is not None:
+            ckpt.save_piece(piece, segs)
         with lock:
             results[(piece.track, piece.index)] = segs
             tracks[piece.track].lane_s += dt
@@ -447,13 +472,16 @@ def run_session(job: dict[str, Any], gate: Any = None, model_factory: Any = None
         tmp.replace(out)
         out_tracks[name] = stats
         st.samples = None
+    if ckpt is not None:
+        ckpt.remove()
     timing.update(transcribe_s=round(transcribe_s, 2), detect_s=float(decision.get("detect_s") or 0.0),
                   decode_s=round(sum(t.decode_s for t in tracks.values()), 2),
                   vad_s=round(sum(t.vad_s for t in tracks.values()), 2), total_s=round(time.monotonic() - started, 2))
     emit_safe(f"TIMING {timing['download_s']:.2f} {timing['load_s']:.2f} {timing['transcribe_s']:.2f}")
     return {"model": str(job["model"]), "device": device, "compute_type": compute_type, "language_detection": decision,
             "tracks": out_tracks, "timing": {k: round(float(v), 2) for k, v in timing.items()},
-            "lanes": lanes, "threads": threads, "pieces": len(pieces), "decoding": dec}
+            "lanes": lanes, "threads": threads, "pieces": len(all_pieces), "decoding": dec,
+            **({"resumed_pieces": len(all_pieces) - len(pieces)} if plan is not None else {})}
 
 
 def session_main(job_path: str, out_path: str) -> int:

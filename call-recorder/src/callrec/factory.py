@@ -57,8 +57,11 @@ def build_components(cfg: Config, profiles: ProfileStore | None = None) -> Compo
 
     def speaker_worker(audio: Path, threads: int, work_dir: Path, progress):  # type: ignore[no-untyped-def]
         from callrec.speakers.worker import run_in_child
+        from callrec.throttle import WorkerThrottle
 
-        return run_in_child(speaker_job(cfg, audio, threads), work_dir, progress)
+        throttle = WorkerThrottle(lambda: cfg.processing.during_call, kind="pause",
+                                  unload_after_s=cfg.processing.unload_after_minutes * 60.0)
+        return run_in_child(speaker_job(cfg, audio, threads), work_dir, progress, throttle=throttle)
 
     def summarizer():  # type: ignore[no-untyped-def]
         from callrec.summary import LlmSummarizer
