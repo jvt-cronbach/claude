@@ -1227,6 +1227,12 @@ beendet (`processing.unload_after_minutes`); nach dem Call geht die Transkriptio
 (fertige Teile werden nicht noch einmal transkribiert, `data\asr_checkpoint`). So sammeln sich auch bei
 mehreren Calls hintereinander keine wartenden Prozesse an.
 
+Pausiert werden die rechenintensiven Schritte (Transkription, Sprechertrennung und -erkennung, Rekonstruktion)
+und die Zusammenfassung durch ein lokales Modell (Ollama/lokaler Server); das Schreiben des Transkripts und eine
+Zusammenfassung über die Claude-API laufen auch während eines Calls. Hält allein die Call-Erkennung die Pause
+(keine Aufnahme) länger als 2 Stunden – etwa weil Teams das Mikrofon nach einem Call offen hält –, rechnet die
+Verarbeitung im Sparmodus weiter, damit keine Aufnahme dauerhaft liegen bleibt.
+
 Im Hauptfenster steht dann „Verarbeitung pausiert, solange ein Call läuft“; **„Trotzdem jetzt
 verarbeiten“** (dort und im Tray-Menü) hebt die Pause für den laufenden Call auf. Andere Einstellungen:
 `pause` (immer anhalten), `gentle` (Sparmodus), `reduce` (wie bis 0.4.3). Wer `reduce` nie bewusst gewählt
@@ -1237,7 +1243,7 @@ Außerdem kostet die Aufnahme selbst seit 0.4.4 deutlich weniger:
 | Was läuft während eines Calls | Intervall | vorher (0.4.3) | jetzt (0.4.4) |
 |---|---|---|---|
 | Transkription/Sprechertrennung des vorigen Calls (Notebook) | dauernd | 5–8 Kerne Dauerlast | pausiert (0 %) |
-| Gerätewahl: alle Geräte und Teams-Sitzungen lesen | 2 s | 1800 vollständige Abfragen/h, je eine Prozessliste | ~600–800/h (2 s nur nach Änderungen, sonst 5–10 s) + kurze Abfragen (nur Geräte-IDs) |
+| Gerätewahl: alle Geräte und Teams-Sitzungen lesen | 2 s | 1800 vollständige Abfragen/h, je eine Prozessliste | ~650–1000/h (2 s nach Änderungen und wenn die Gegenseite gerade still wird, sonst 5–10 s) + kurze Abfragen (nur Geräte-IDs) |
 | Aufnahme-Ende: Teams-Mikrofon prüfen | 3 s | eigene Abfrage + Prozessliste | nutzt die Abfrage der Gerätewahl |
 | Prozessliste der Anruf-App (psutil) | 2 s + 3 s | ~3000 Listen/h | ~60/h (Windows: ein Toolhelp-Aufruf) |
 | Gerätenamen (Eigenschaftsspeicher) | je Abfrage und Gerät | jedes Mal | einmal je Gerät |

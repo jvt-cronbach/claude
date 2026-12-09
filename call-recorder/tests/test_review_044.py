@@ -290,3 +290,35 @@ def test_a_damaged_or_foreign_checkpoint_is_never_used(tmp_path: Path, monkeypat
     assert plan is not None and plan.remaining("mic")
     (tmp_path / "c2" / "plan.json").write_text("{", encoding="utf-8")
     assert c.load() is None
+
+
+# -- the week: nothing stays unprocessed ---------------------------------------------------------------------------
+def test_a_week_of_back_to_back_calls_leaves_nothing_unprocessed_even_with_a_stuck_call_signal():
+    from tests import weeksim as ws
+
+    for seed in range(3):
+        r = ws.week(seed)
+        assert not r["never"] and r["worst_delay_h"] < 72, r  # Friday's last calls: Monday morning
+        r = ws.week(seed, lid_after_last_call=True)
+        assert not r["never"] and not r["retention_risk"], r
+        # Teams keeps the microphone open from Wednesday 14:00 to the end: up to 0.4.4 nothing after that
+        # was ever processed (the queue waited for the end of a "call" that never came)
+        r = ws.week(seed, stuck_from=2 * ws.DAY + 14 * 3600)
+        assert not r["never"], r
+
+
+# -- priority 5: a reloaded page is never left "hidden" ------------------------------------------------------------
+def test_a_reloaded_main_page_gets_the_live_state_again(monkeypatch, tmp_path: Path):
+    import threading
+
+    from callrec.ui import webapp
+    from callrec.ui.bridge import Bridge
+
+    monkeypatch.setattr(webapp, "clear_start_marker", lambda: None)
+    core = SimpleNamespace(events=SimpleNamespace(set_ready=lambda which: None), page_ready=threading.Event(),
+                           page_hidden=False)
+    b = Bridge(core)  # type: ignore[arg-type]
+    b.page_visible(False)  # minimised, then the page watchdog reloads it
+    assert core.page_hidden
+    b.ready("main")  # the rest of ready() needs a full core: the error is returned, the flag is reset first
+    assert core.page_hidden is False and core.page_ready.is_set()

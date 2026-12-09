@@ -139,8 +139,8 @@ def week(seed: int = 0, *, lid_after_last_call: bool = False, stuck_from: float 
                                                     set_eff=lambda pid, on: True, clock=lambda: clock[0],
                                                     current_fn=current,
                                                     kind="lanes" if cur.stage == "transcribe" else "pause")
-                    ended = []
-                    cur.ctl.step(1, lambda line: True, lambda: ended.append(True))
+                    ended: list[bool] = []
+                    cur.ctl.step(1, lambda line: True, lambda ended=ended: ended.append(True))
                     if ended:  # ended during a long pause: finished pieces are kept (checkpoint)
                         cur.rec.unloads += 1
                         if cur.stage == "transcribe":  # the pieces being decoded start again

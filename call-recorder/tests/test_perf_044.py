@@ -171,7 +171,9 @@ def test_worker_throttle_pauses_lowers_priority_and_unloads_after_a_long_pause()
         assert w.step(7, lambda line: sent.append(line) or True, lambda: killed.append(True))
     t[0] = 611.0
     assert not w.step(7, lambda line: sent.append(line) or True, lambda: killed.append(True))
-    assert sent == ["LANES 1", "LANES 0"] and eff == [(7, False), (7, True)] and killed == [True] and w.unloaded
+    # (review: each change is applied once more on the next poll - the venv launcher's child starts late)
+    assert sent == ["LANES 1", "LANES 0"] and eff == [(7, False), (7, True), (7, True)] and killed == [True] \
+        and w.unloaded
     sp = th.WorkerThrottle(lambda: "pause", kind="pause", current_fn=lambda m: th.Throttle(th.PAUSE, "x"),
                            set_eff=lambda p, on: True)
     out: list[str] = []
@@ -340,7 +342,9 @@ def test_route_guard_budget_per_hour_in_a_normal_call():
         r = rs.normal_call(seed, flaps=False, failures=False)
         assert r.probes <= 800 and r.light_probes <= 1800 and r.false_switches == 0, (seed, r.probes)
     r = rs.normal_call(3)  # with Bluetooth flaps and read failures: more, still well below
-    assert r.probes <= 1000
+    # (review of 0.4.4: a remote side silent for 5 s is read every 2 s - a call that moves between two present
+    # endpoints is followed in <= 12 s instead of up to 20 s - which costs some reads)
+    assert r.probes <= 1100
 
 
 def test_a_headset_connected_mid_call_is_still_followed_within_seconds():

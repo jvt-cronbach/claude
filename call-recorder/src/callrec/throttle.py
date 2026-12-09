@@ -277,6 +277,7 @@ class WorkerThrottle:
         self.current_fn = current_fn or (lambda m: current(m))
         self.sent: str | None = None
         self.efficient: bool | None = None
+        self._reapply = 0
         self.paused_since: float | None = None
         self.unloaded = False
         self.last: Throttle | None = None
@@ -308,7 +309,10 @@ class WorkerThrottle:
             self.sent = line
             self.report(t)
         eff = t.action in (GENTLE, PAUSE)
-        if eff != self.efficient:
+        if eff != self.efficient or self._reapply > 0:
+            # applied once more on the next poll: the venv launcher starts the real interpreter a moment after
+            # the worker process itself (set_efficiency also reaches the launcher's children)
+            self._reapply = 1 if eff != self.efficient else self._reapply - 1
             self.set_eff(pid, eff)
             self.efficient = eff
         now = self.clock()

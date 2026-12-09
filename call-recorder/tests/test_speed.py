@@ -643,7 +643,8 @@ def test_pause_mode_waits_while_a_call_runs(tmp_path: Path, monkeypatch):
         from callrec.pipeline import ProcessingCancelled
 
         with pytest.raises(ProcessingCancelled):
-            pipeline.run(rec, {"render"}, should_cancel=lambda: bool(seen.append(("x", "")) or len(seen) > 40))
+            # (0.4.4 review: writing the transcript no longer waits; a summary by a local model does)
+            pipeline.run(rec, {"summarize"}, should_cancel=lambda: bool(seen.append(("x", "")) or len(seen) > 40))
     finally:
         th.set_call_active(False)
 
