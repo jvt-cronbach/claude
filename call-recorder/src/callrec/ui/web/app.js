@@ -152,11 +152,19 @@ function renderRail() {
     <div class="rail-spacer"></div>
     <a href="#" class="rail-item" data-act="hide" title="Fenster schließen – CallRecorder läuft im Infobereich weiter">${I("expand")}<span class="lbl">Ausblenden</span></a>`;
 }
+function routeAlert(compact) {
+  const al = ((S.state || {}).route || {}).alert;
+  if (!al) return "";
+  return compact
+    ? h`<div class="recbar err" role="alert">${I("alert")}<span class="strong">${al.headline}</span><span class="grow"></span>${al.can_switch ? btn("Umschalten", { cls: "btn-sm btn-primary", act: "route-switch" }) : ""}</div>`
+    : h`<div class="banner banner-err" role="alert" data-testid="route-alert">${I("alert")}<div class="bd"><b>${al.headline}</b><br>${al.detail}</div>${al.can_switch ? btn("Umschalten", { cls: "btn-primary btn-sm", act: "route-switch" }) : ""}</div>`;
+}
 function renderRecbar() {
   const r = S.state.recording || {}, v = (S.state.autostop || {}).view;
   const el = $("#recbar");
   if (!r.on || S.route === "home") { el.innerHTML = ""; return; }
-  el.innerHTML = v ? h`<div class="recbar warn" role="alert">${I("clock")}<span class="strong" data-live="cd-head">${v.headline}</span><span class="grow"></span>
+  const ra = routeAlert(true);
+  el.innerHTML = ra && !v ? ra : v ? h`<div class="recbar warn" role="alert">${I("clock")}<span class="strong" data-live="cd-head">${v.headline}</span><span class="grow"></span>
       ${btn(v.keep_label || "Weiter aufnehmen", { cls: "btn-sm", act: "keep" })}${btn(v.stop_label || "Jetzt beenden", { cls: "btn-sm btn-record", icon: "stop", act: "stopnow" })}</div>`
     : h`<div class="recbar" role="status"><span class="rec-dot" aria-hidden="true"></span><span class="strong">Aufnahme läuft</span><span class="num strong" data-live="clock">${clock(r.elapsed)}</span>
       <span class="grow ellipsis title">${r.title}</span>${btn("Zur Aufnahme", { cls: "btn-sm btn-subtle", act: "go", attrs: data({ to: "home" }) })}${btn("Beenden", { cls: "btn-sm btn-record", icon: "stop", act: "stop" })}</div>`;
@@ -296,7 +304,9 @@ function heroRecording() {
       <div class="ring" aria-hidden="true"><svg viewBox="0 0 64 64"><circle class="bg" cx="32" cy="32" r="28"/><circle class="fg" cx="32" cy="32" r="28" stroke-dasharray="175.9" data-off="${175.9 * (1 - Math.min(1, left / total))}" data-live="ring"/></svg><b data-live="cd">${left}</b></div>
       <div class="stack-sm"><h3 data-live="cd-head">${v.headline}</h3><p class="muted">${v.detail}</p>
         <div class="btn-row">${btn(v.stop_label || "Jetzt beenden", { cls: "btn-record", icon: "stop", act: "stopnow" })}${btn(v.keep_label || "Weiter aufnehmen", { act: "keep" })}</div></div></div>` : ""}
+    ${routeAlert(false)}
     <div class="meters">${meterRow("mic", "Eigenes Mikrofon", "mic", lv.mic)}${meterRow("headset", "Gegenseite", "remote", lv.remote)}</div>
+    ${(S.state.route || {}).line ? h`<div class="autostop" data-testid="route-line">${I("mic", "ico-sm")}<span><b>Aufgenommen:</b> ${S.state.route.line}</span></div>` : ""}
     ${v ? "" : h`<div class="hero-actions">${btn("Aufnahme beenden", { cls: "btn-record btn-lg", icon: "stop", act: "stop" })}</div>`}
     ${a.message ? h`<div class="banner banner-warn has-x">${I("info")}<div class="bd">${a.message}</div><button class="icon-btn x" data-act="as-dismiss" aria-label="Ausblenden">${I("x", "ico-sm")}</button></div>` : ""}
     ${a.status ? h`<div class="autostop">${I("info", "ico-sm")}<span><b>Automatisches Ende:</b> ${a.status}</span></div>` : ""}
@@ -427,7 +437,7 @@ function miniSteps(d) {
 }
 const MORE = [
   ["retranscribe", "lang", "Neu transkribieren …"], ["assign_event", "calendar", "Termin zuordnen …"], ["participants", "people", "Teilnehmende bearbeiten …"],
-  ["rename", "pencil", "Umbenennen …"], "-", ["rerender", "doc", "Transkript neu darstellen"], ["recheck", "fingerprint", "Sprecher neu erkennen …"], ["explain", "info", "Warum (nicht) erkannt? …"], ["diagnostics", "doc", "Diagnose der Sprechererkennung exportieren …"],
+  ["rename", "pencil", "Umbenennen …"], "-", ["rerender", "doc", "Transkript neu darstellen"], ["recheck", "fingerprint", "Sprecher neu erkennen …"], ["explain", "info", "Warum (nicht) erkannt? …"], ["diagnostics", "doc", "Diagnose der Sprechererkennung exportieren …"], ["reconstruct", "headset", "Gegenseite fehlt – aus der Mikrofonspur rekonstruieren"],
   ["speaker_limit", "people", "Weitere Sprecher zulassen / begrenzen"], ["reprocess", "refresh", "Komplett neu verarbeiten …"], ["folder", "folder", "Ordner öffnen"], "-",
   ["pin", "lock", "Behalten (nicht automatisch löschen)"], ["delete_audio", "trash", "Nur Audio löschen …"],
   ["delete_material", "trash", "Audio und Transkript löschen …"], ["delete", "trash", "Aufnahme vollständig löschen …", "Entf"],
@@ -738,6 +748,8 @@ DLG.start = d => {
     <div class="field"><label class="label" for="st-title">Titel</label><input class="input" id="st-title" value="${x.title}" placeholder="Anruf"></div>
     <div class="field"><label class="label" for="st-people">Teilnehmende</label><textarea class="textarea" id="st-people" rows="4" spellcheck="false" placeholder="Eine Person pro Zeile, optional: Name &lt;E-Mail&gt;">${x.participants_text}</textarea>
       <div class="row-flex"><span class="help grow">Nur diese Personen werden später automatisch als Sprecher erkannt.</span>${btn(".ics-Einladung importieren …", { cls: "btn-subtle btn-sm", icon: "calendar", act: "import-ics" })}</div></div>
+    ${x.devices ? h`<p class="help" id="st-devices">${I("mic", "ico-sm")} ${x.devices}</p>` : ""}
+    ${x.device_warning ? h`<div class="banner banner-warn" role="alert" id="st-device-warning">${I("alert")}<div class="bd">${x.device_warning}</div></div>` : ""}
     ${x.error ? h`<div class="banner banner-err error-line" role="alert">${I("alert")}<div class="bd">${x.error}</div></div>` : ""}`,
   h`<span class="caption muted left">${x.record_note}</span>${btn(x.cancel_label, { act: "dlg-cancel" })}<button class="btn btn-record" data-act="st-go" id="st-go" ${ask ? "" : raw("disabled")}>${I("rec", "ico-sm")}${x.start_label}</button>`);
 };
@@ -1025,8 +1037,8 @@ function liveUpdate() {
   }
 }
 function shape(st) {
-  const q = st.queue || {}, a = st.autostop || {};
-  return JSON.stringify([st.recording && st.recording.on, st.recording && st.recording.title, !!a.view, a.view && a.view.kind, a.message, a.status, q.current && [q.current.id, q.current.step, q.current.cancel_requested, q.current.fraction < 0], (q.pending || []).length, st.setup && st.setup.open]);
+  const q = st.queue || {}, a = st.autostop || {}, ro = st.route || {};
+  return JSON.stringify([ro.line, ro.alert && [ro.alert.headline, ro.alert.can_switch], st.recording && st.recording.on, st.recording && st.recording.title, !!a.view, a.view && a.view.kind, a.message, a.status, q.current && [q.current.id, q.current.step, q.current.cancel_requested, q.current.fraction < 0], (q.pending || []).length, st.setup && st.setup.open]);
 }
 HANDLERS.state = st => {
   const before = shape(S.state);
@@ -1069,6 +1081,7 @@ A.stop = () => act("stop_recording");
 A.stopnow = () => act("autostop", "stop");
 A.keep = () => act("autostop", "keep");
 A["as-dismiss"] = () => act("autostop", "dismiss");
+A["route-switch"] = () => act("route_switch");
 A.menu = el => {
   S.menu = S.menu === el.dataset.menu ? "" : el.dataset.menu; renderMain();
   if (S.menu === "events") { const f = $("#ev-q") || $("#ev-list [aria-selected=true]") || $("#ev-list .evo"); if (f) f.focus(); return; }

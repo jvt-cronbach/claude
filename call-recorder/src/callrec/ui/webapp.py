@@ -118,6 +118,7 @@ class WebCore:
         self.samples: Any = None
         self.me_provider: Any = None
         self.autostop: Any = None
+        self.route: Any = None
 
     # ------------------------------------------------------------------ wiring
     def wire(self) -> None:
@@ -749,6 +750,12 @@ def _boot(core: WebCore, start_minimized: bool) -> None:
     controller.stop_info = autostop.info
     actions.autostop = autostop
     core.autostop = autostop
+    from callrec.ui.app import build_route_runner
+
+    route = build_route_runner(cfg, controller, core.loop.post, ui.notify, autostop)
+    route.attention = attention
+    actions.route = route
+    core.route = route
     autostop.start()
 
     def quit_app() -> None:
@@ -862,7 +869,7 @@ def _boot(core: WebCore, start_minimized: bool) -> None:
                 core.events.emit("state", state)
             if windows.indicator_shown:
                 core.events.emit("state", state, target="indicator")
-                view = (state.get("autostop") or {}).get("view")
+                view = (state.get("autostop") or {}).get("view") or ((state.get("route") or {}).get("alert"))
                 windows.set_indicator(True, countdown=view is not None)
         core.loop.after(250 if controller.is_recording else 1000, tick)
 

@@ -289,6 +289,8 @@ class WasapiBackend:
         # endpoints the auto-stop probes during the recording: the mic's endpoint and where Teams was active
         self.probe_endpoints: list[str] = []
         self.teams_endpoint: tuple[str, str] | None = None  # (id, name) Teams was active on at the start
+        self.route_plan: Any = None  # callrec.audio.routing.RoutePlan of the start (None = 0.4.2 resolution)
+        self.topology: Any = None
         with PA_LOCK:
             if REGISTRY.pa_active:
                 if any(r.kind == "stream" for r in REGISTRY.live()):
@@ -396,19 +398,73 @@ class WasapiBackend:
                 PROBE_LOCK.release()
         return comm_default
 
+    def _topology(self) -> Any:
+        """Where the call app captures/renders (:func:`callrec.audio.endpoints.read_topology`), or None.
+        Never waits long for another thread's probe (one hanging on a vanishing Bluetooth device would
+        block the recording start) - without it the 0.4.2 resolution follows."""
+        from callrec.audio.endpoints import PROBE_LOCK, CoreAudio, read_topology
+
+        if not PROBE_LOCK.acquire(timeout=self.PROBE_WAIT_S):
+            log.warning("Geräte der Anruf-App nicht ermittelt (eine andere Abfrage läuft) - Standardgeräte")
+            return None
+        try:
+            with com_initialized():
+                api = CoreAudio()
+                try:
+                    return read_topology(api, self.teams_processes)
+                finally:
+                    api.release()
+        except Exception:
+            log.exception("Geräte der Anruf-App nicht ermittelbar - Standardgeräte")
+            return None
+        finally:
+            PROBE_LOCK.release()
+
     def resolve_devices(self, mic_pref: str, loopback_pref: str) -> tuple[DeviceSpec, DeviceSpec]:
         """The PortAudio devices to record: endpoint names (Windows API) mapped to the PortAudio
-        WASAPI devices of THIS initialisation (current device list - also after a device change)."""
+        WASAPI devices of THIS initialisation (current device list - also after a device change).
+
+        0.4.3: both endpoints from where the call app captures AND renders (:func:`callrec.audio.routing.plan`);
+        without session information (no Teams process, read failed) the 0.4.2 way: Teams' active
+        capture endpoint, else the communications defaults."""
+        from callrec.audio.routing import plan
+
         mics = self.capture_devices()
         loops = self.loopback_devices()
         if not mics:
             raise WasapiUnavailable("Kein WASAPI-Mikrofon gefunden.")
         if not loops:
             raise WasapiUnavailable("Kein WASAPI-Loopback-Gerät gefunden.")
-        cap_eps, cap_default = self._endpoints(E_CAPTURE)
-        ren_eps, ren_default = self._endpoints(E_RENDER)
+        topo = self._topology() if self.teams_processes or "auto" in (mic_pref.strip().lower(),
+                                                                       loopback_pref.strip().lower()) else None
+        self.topology = topo
+        mic_eid = loop_eid = ""
+        usable = topo is not None and all(topo.endpoints.get(f) and topo.defaults.get(f) for f in (E_CAPTURE, E_RENDER))
+        if usable:
+            assert topo is not None
+            rp = plan(topo, mic_pref, loopback_pref)
+            self.route_plan = rp
+            for line in rp.mismatches:
+                log.warning("Gerätewahl: %s", line)
+            log.info("Gerätewahl: %s", rp.preview_line())
+            for s in topo.sessions:
+                log.info("Sitzung der Anruf-App: %s", s.describe())
+            mic_name = rp.mic.name if rp.mic is not None else ""
+            loop_name = rp.remote.name if rp.remote is not None else ""
+            mic_eid = rp.mic.endpoint_id if rp.mic is not None else ""
+            loop_eid = rp.remote.endpoint_id if rp.remote is not None else ""
+            if rp.auto_mic is not None and rp.auto_mic.certain:
+                self.teams_endpoint = (rp.auto_mic.endpoint_id, rp.auto_mic.name)
+            cap_eps = {e.name: e.id for e in topo.endpoints[E_CAPTURE]}
+            ren_eps = {e.name: e.id for e in topo.endpoints[E_RENDER]}
+        else:  # the 0.4.2 resolution
+            self.route_plan = None
+            cap_eps, cap_default = self._endpoints(E_CAPTURE)
+            ren_eps, ren_default = self._endpoints(E_RENDER)
+            mic_name = self._auto_name(E_CAPTURE, cap_default) if mic_pref.strip().lower() == "auto" else mic_pref
+            loop_name = (self._auto_name(E_RENDER, ren_default) if loopback_pref.strip().lower() == "auto"
+                         else loopback_pref)
 
-        mic_name = self._auto_name(E_CAPTURE, cap_default) if mic_pref.strip().lower() == "auto" else mic_pref
         default_in = self._default_index(d_in=True)
         mic, note = map_endpoint(mics, mic_name, default_in)
         if note:
@@ -416,20 +472,32 @@ class WasapiBackend:
         if mic is None:
             log.warning("Mikrofon %r nicht gefunden - verwende WASAPI-Standardeingang", mic_name)
             mic = self._spec(self._pa.get_default_wasapi_device(d_in=True), "mic")
-        mic = dataclasses.replace(mic, endpoint_id=self._endpoint_id(cap_eps, mic.name))
+            mic_eid = ""
+        mic = dataclasses.replace(mic, endpoint_id=mic_eid or self._endpoint_id(cap_eps, mic.name))
 
-        loop_name = self._auto_name(E_RENDER, ren_default) if loopback_pref.strip().lower() == "auto" else loopback_pref
         loop, note = map_endpoint(loops, loop_name)
         if note:
             log.info("Ausgabegerät %r: %s", loop_name, note)
         if loop is None:
             log.warning("Ausgabegerät %r nicht gefunden - verwende Standard-Loopback", loop_name)
             loop = self._spec(self._pa.get_default_wasapi_loopback(), "loopback")
-        loop = dataclasses.replace(loop, endpoint_id=self._endpoint_id(ren_eps, base_name(loop.name)))
+            loop_eid = ""
+        loop = dataclasses.replace(loop, endpoint_id=loop_eid or self._endpoint_id(ren_eps, base_name(loop.name)))
         self.probe_endpoints = [e for e in (mic.endpoint_id, self.teams_endpoint[0] if self.teams_endpoint else "")
                                 if e]
         self.probe_endpoints = list(dict.fromkeys(self.probe_endpoints))
         return mic, loop
+
+    def find_device(self, track: str, endpoint_name: str, endpoint_id: str = "") -> DeviceSpec | None:
+        """The PortAudio device of THIS initialisation for an endpoint (switch during a recording), or None
+        when PortAudio does not list it - a device connected after the initialisation (PyAudioWPatch
+        0.2.12.9 offers no device-list update) needs a new initialisation. Only an exact or truncated
+        name counts, never a merely similar one."""
+        devices = self.capture_devices() if track == "mic" else self.loopback_devices()
+        found, note = map_endpoint(devices, endpoint_name)
+        if found is None or note == "ähnlicher Name":
+            return None
+        return dataclasses.replace(found, endpoint_id=endpoint_id)
 
     def _default_index(self, d_in: bool) -> str:
         try:

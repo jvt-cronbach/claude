@@ -365,7 +365,50 @@ class MainWindow:
         self.autostop_close_btn.grid(row=0, column=3, rowspan=2, padx=self.px(4))
         self.autostop_frame.grid_remove()
         self._autostop_kind = ""
+        # 0.4.3: which devices are recorded, and the warning "Gegenseite wird nicht aufgenommen" (+ Umschalten)
+        self.route_info = tk.StringVar(value="")
+        ttk.Label(f, textvariable=self.route_info, foreground="#555").grid(
+            row=4, column=0, columnspan=3, sticky="w", padx=self.px(8))
+        self.route_frame = ttk.Frame(f, style="Prompt.TFrame", padding=self.px(6))
+        self.route_frame.grid(row=5, column=0, columnspan=3, sticky="we", padx=self.px(8), pady=(self.px(4), self.px(6)))
+        self.route_frame.columnconfigure(0, weight=1)
+        self.route_head = tk.StringVar(value="")
+        self.route_detail = tk.StringVar(value="")
+        ttk.Label(self.route_frame, textvariable=self.route_head, style="Prompt.TLabel", foreground="#b00020").grid(
+            row=0, column=0, sticky="w")
+        ttk.Label(self.route_frame, textvariable=self.route_detail, style="PromptDetail.TLabel",
+                  wraplength=self.px(640)).grid(row=1, column=0, sticky="w")
+        self.route_switch_btn = ttk.Button(self.route_frame, text="Umschalten", command=self.route_switch)
+        self.route_switch_btn.grid(row=0, column=1, rowspan=2, padx=self.px(4))
+        self.route_frame.grid_remove()
         return f
+
+    # -- devices during a recording (0.4.3) -------------------------------
+    def route_switch(self) -> None:
+        route = getattr(self.app, "route", None)
+        if route is not None:
+            route.user_switch()
+        self._update_route()
+
+    def _update_route(self) -> None:
+        route = getattr(self.app, "route", None)
+        view = route.view() if route is not None and self.controller.is_recording else None
+        if view is None:
+            self.route_info.set("")
+            self.route_frame.grid_remove()
+            return
+        self.route_info.set(view["line"])
+        alert = view.get("alert")
+        if alert is None:
+            self.route_frame.grid_remove()
+            return
+        self.route_head.set("⚠ " + alert["headline"])
+        self.route_detail.set(alert["detail"])
+        if alert.get("can_switch"):
+            self.route_switch_btn.grid()
+        else:
+            self.route_switch_btn.grid_remove()
+        self.route_frame.grid()
 
     # -- automatic end ----------------------------------------------------
     @property
@@ -623,6 +666,7 @@ class MainWindow:
             "recheck": self._a(self.app.recheck_speakers),
             "explain": self._a(self.app.explain_speakers),
             "diagnostics": self._a(self.app.export_diagnostics),
+            "reconstruct": self._a(self.app.reconstruct),
             "rerender": self._a(self.app.rerender),
             "speaker_limit": self._a(self.app.toggle_speaker_limit),
             "process_now": self._a(self.app.process_now),
@@ -655,6 +699,7 @@ class MainWindow:
             ("recheck", "Sprecher neu erkennen …"),
             ("explain", "Warum (nicht) erkannt? …"),
             ("diagnostics", "Diagnose der Sprechererkennung exportieren …"),
+            ("reconstruct", "Gegenseite fehlt – aus der Mikrofonspur rekonstruieren"),
             ("rerender", "Transkript neu darstellen"),
             ("speaker_limit", "Weitere Sprecher zulassen / begrenzen"),
             ("retranscribe", "Neu transkribieren …"),
@@ -1004,6 +1049,7 @@ class MainWindow:
             self.event_combo.state(["!disabled", "readonly"])
             self.event_btn.state(["!disabled"])
         self._update_autostop()
+        self._update_route()
 
     def _update_jobs(self) -> None:
         snap = self.queue.snapshot()

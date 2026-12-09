@@ -78,6 +78,15 @@ async function overflow(p) {
     check((await p.textContent(".hero h2")).includes("Jour fixe <b>Test</b>"), "Titel als Text");
     check(await p.$(".rec-pill") !== null, "Aufnahme-Anzeige in der Titelleiste");
     await shot(p, "recording_1366x768_light");
+    // 0.4.3: the remote side is not recorded -> prominent warning with one-click "Umschalten"
+    await p.evaluate(() => window.__routeAlert());
+    await p.waitForSelector("[data-testid=route-alert]");
+    check((await p.textContent("[data-testid=route-alert]")).includes("Gegenseite wird nicht aufgenommen – Ton läuft über Kopfhörer"), "Warnung „Gegenseite wird nicht aufgenommen“");
+    check((await p.textContent("[data-testid=route-line]")).includes("Gegenseite: Lautsprecher"), "aufgenommene Geräte sichtbar");
+    await shot(p, "route_alert_1366x768_light");
+    await p.click("[data-testid=route-alert] [data-act=route-switch]");
+    await p.waitForSelector("[data-testid=route-alert]", { state: "detached" });
+    check((await calls(p)).some(c => c[0] === "route_switch") && (await p.textContent("[data-testid=route-line]")).includes("(Teams gibt hier aus)"), "„Umschalten“ ruft route_switch, Warnung weg");
     await p.evaluate(() => window.__countdown(24));
     await p.waitForSelector(".countdown");
     check((await p.textContent(".countdown")).includes("Weiter aufnehmen"), "Countdown mit „Weiter aufnehmen“");

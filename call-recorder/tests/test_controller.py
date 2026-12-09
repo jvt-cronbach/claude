@@ -200,7 +200,7 @@ def test_tick_notifies_each_recording_problem_once(tmp_path: Path):
 
     ctl.recorder._writers["mic"].last_data_t = time.monotonic()  # type: ignore[union-attr]  # fake stream uses t=0
     assert ctl.tick() == []
-    ctl.recorder._streams[0].active = False  # type: ignore[union-attr]
+    ctl.recorder._streams["mic"].active = False  # type: ignore[union-attr]
     ctl.tick()
     ctl.tick()
     problems = [n for n in ui.notes if n[0] == "Problem bei der Aufnahme"]

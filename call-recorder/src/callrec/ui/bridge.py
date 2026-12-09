@@ -28,7 +28,8 @@ jslog = logging.getLogger("callrec.ui.page")
 
 _ID = re.compile(r"^[^\\/:*?\"<>|\x00-\x1f]{1,200}$")
 REC_ACTIONS = ("process_now", "review", "resummarize", "handoff", "play", "folder", "retranscribe", "assign_event",
-               "participants", "recheck", "rerender", "speaker_limit", "reprocess", "explain", "diagnostics")
+               "participants", "recheck", "rerender", "speaker_limit", "reprocess", "explain", "diagnostics",
+               "reconstruct")
 
 
 # js_api object -> {"core": WebCore, "window": name}; not reachable by attribute access from the page
@@ -158,6 +159,7 @@ class Bridge:
                          "view": ({"kind": view.kind, "headline": view.headline, "detail": view.detail,
                                    "seconds_left": view.seconds_left, "keep_label": view.keep_label,
                                    "stop_label": view.stop_label} if view is not None else None)},
+            "route": (self._route_view() if c.is_recording else None) or {},
             "queue": queue_dto(core.queue.snapshot()),
             "status": core.ui.status_text,
             "setup": core.setup_summary,
@@ -227,6 +229,22 @@ class Bridge:
         if what == "dismiss":
             return self._post(a.dismiss_message)
         raise BridgeError("Unbekannte Aktion")
+
+    def _route_view(self) -> dict[str, Any] | None:
+        route = getattr(_core(self).actions, "route", None)
+        try:
+            return route.view() if route is not None else None
+        except Exception:
+            log.debug("Gerätewahl nicht lesbar", exc_info=True)
+            return None
+
+    @safe
+    def route_switch(self) -> dict[str, Any]:
+        """ "Umschalten" on the warning "Gegenseite wird nicht aufgenommen – Ton läuft über …"."""
+        route = getattr(_core(self).actions, "route", None)
+        if route is None:
+            return {"ok": False}
+        return self._post(route.user_switch)
 
     # ------------------------------------------------------------------ dialogs
     @safe
@@ -310,6 +328,7 @@ class Bridge:
             "rerender": lambda: a.rerender(rec), "speaker_limit": lambda: a.toggle_speaker_limit(rec),
             "reprocess": lambda: a.reprocess(rec),
             "explain": lambda: a.explain_speakers(rec), "diagnostics": lambda: a.export_diagnostics(rec),
+            "reconstruct": lambda: a.reconstruct(rec),
         }
         return self._post(fns[key])
 
@@ -667,6 +686,10 @@ class CompanionApi:
     @safe
     def autostop(self, what: str) -> dict[str, Any]:
         return dict(Bridge(_core(self)).autostop(what))
+
+    @safe
+    def route_switch(self) -> dict[str, Any]:
+        return dict(Bridge(_core(self)).route_switch())
 
     @safe
     def toast_answer(self, choice: str, toast_id: str = "") -> bool:

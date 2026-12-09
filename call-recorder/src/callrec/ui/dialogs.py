@@ -120,6 +120,11 @@ def ask_start(root: tk.Tk, suggestion: Suggestion, me: Person, calendar: Calenda
         ttk.Checkbutton(frame, text=texts.checkbox, variable=consent_var, command=on_check).pack(
             anchor="w", padx=8, pady=4)
     ttk.Label(frame, text=texts.record_note, wraplength=520, foreground="#555").pack(anchor="w", padx=8, pady=2)
+    if suggestion.devices:
+        ttk.Label(frame, text=suggestion.devices, wraplength=520, foreground="#555").pack(anchor="w", padx=8, pady=2)
+    if suggestion.device_warning:
+        ttk.Label(frame, text="Achtung: " + suggestion.device_warning, wraplength=520, foreground="#b00020").pack(
+            anchor="w", padx=8, pady=2)
 
     buttons = ttk.Frame(win)
     buttons.grid(row=5, column=0, columnspan=2, sticky="e", **PAD)

@@ -99,6 +99,7 @@ class AppActions:
         self.quit_handler: Callable[[], None] = lambda: None
         self.show_window_handler: Callable[[], None] = lambda: None
         self.autostop: Any = None  # AutoStopRunner (countdown banner in the main window), set by the app
+        self.route: Any = None  # RouteRunner (devices and "Gegenseite wird nicht aufgenommen"), set by the app
         self.detection: Any = None  # DetectionService (started/stopped when the settings are saved)
         self.housekeeping: Any = None  # Housekeeping (audio watchdog, leftover workers, diagnostics)
         # recordings with an open question or dialog (after-recording question, speaker assignment):
@@ -286,6 +287,20 @@ class AppActions:
             return False
         self.controller.resummarize(rec)
         self.ui.notify("Zusammenfassung wird neu erstellt", rec.folder.name)
+        self._changed(rec)
+        return True
+
+    def reconstruct(self, rec: Recording | None = None) -> bool:
+        """ "Gegenseite fehlt – aus der Mikrofonspur rekonstruieren" (0.4.3): speaker separation on the mic
+        track; a second file, clearly labelled - or the plain statement that the remote side is lost."""
+        rec = self._resolve(rec)
+        if rec is None:
+            return False
+        if self.controller.is_busy(rec):
+            self.ui.notify("Bitte warten", "Die Aufnahme wird gerade aufgenommen oder verarbeitet.")
+            return False
+        self.controller.process(rec, STEP_PRESETS["reconstruct"])
+        self.ui.notify("Gegenseite rekonstruieren", f"{rec.folder.name}: Stimmen auf der Mikrofonspur werden getrennt …")
         self._changed(rec)
         return True
 

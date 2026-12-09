@@ -39,6 +39,11 @@ MIN_WORD_LEN = 3  # "ja", "und" ... occur everywhere and prove nothing
 # A full call has the other side talking for minutes; below this the "little speech" check
 # would fire on short test recordings.
 REMOTE_MIN_SPEECH_S = 60.0
+# 0.4.3 "remote side missing": at least this much speech on the mic track, and on the remote track less
+# than 3 % of it and less than 5 s (a real call has the other side talking for minutes)
+REMOTE_MISSING_MIC_S = 60.0
+REMOTE_MISSING_FRACTION = 0.03
+REMOTE_MISSING_ABS_S = 5.0
 # "Little speech": less than 5 % of the remote speech time and less than 10 s in absolute terms.
 MIC_LITTLE_FRACTION = 0.05
 MIC_LITTLE_ABS_S = 10.0
@@ -70,10 +75,11 @@ class TrackReport:
     self_suspects: dict[str, dict[str, float]] = field(default_factory=dict)  # speaker -> metrics
     metrics: dict[str, Any] = field(default_factory=dict)
     mic_unreliable: bool = False  # mic track is not (only) the user's voice
+    remote_missing: str = ""  # 0.4.3: the remote track is (essentially) silent although a conversation ran
 
     def to_dict(self) -> dict[str, Any]:
         return {"warnings": self.warnings, "self_suspects": self.self_suspects, "metrics": self.metrics,
-                "mic_unreliable": self.mic_unreliable}
+                "mic_unreliable": self.mic_unreliable, "remote_missing": self.remote_missing}
 
 
 def speech_spans(asr: AsrResult | None) -> list[tuple[float, float]]:
@@ -228,6 +234,11 @@ def check(
                    "mic_words": mic_words, "mic_words_also_remote": round(mic_dup, 3),
                    "remote_words": remote_words, "remote_words_also_mic": round(remote_dup, 3),
                    "envelope_corr": round(env_corr, 3), "lag_s": (signal or {}).get("lag_s")}
+    if mic_s >= REMOTE_MISSING_MIC_S and remote_s < max(REMOTE_MISSING_ABS_S, REMOTE_MISSING_FRACTION * mic_s):
+        rep.remote_missing = (
+            f"Auf der Spur der Gegenseite ist (fast) nichts zu hören ({remote_s:.0f} s Sprache gegenüber {mic_s:.0f} s "
+            "auf dem eigenen Mikrofon) – die Gegenseite wurde vermutlich nicht aufgenommen (der Call lief über ein "
+            "anderes Ausgabegerät). Transkript und Zusammenfassung enthalten nur die eigenen Beiträge.")
     if remote_s >= REMOTE_MIN_SPEECH_S and mic_s < max(MIC_LITTLE_ABS_S, MIC_LITTLE_FRACTION * remote_s):
         rep.warnings.append(
             f"Die Mikrofonspur enthält kaum Sprache ({mic_s:.0f} s gegenüber {remote_s:.0f} s der Gegenseite). Wurde "

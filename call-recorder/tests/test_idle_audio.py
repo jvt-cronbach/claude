@@ -549,13 +549,16 @@ def test_device_lost_stops_cleanly(tmp_path: Path):
     assert ctl.start()
     rec = ctl.recorder
     assert rec is not None
-    for s in rec._streams:
+    for s in rec._streams.values():
         s.active = False  # both devices gone (sleep, unplugged)
     clock = [rec.clock()]
     rec.clock = lambda: clock[0]
     ctl.tick()
     assert ctl.is_recording  # not at once
     clock[0] += 11
+    ctl.tick()
+    assert ctl.is_recording  # 0.4.3: time to follow the call app to another device first
+    clock[0] += 20
     ctl.tick()
     assert not ctl.is_recording and fb.instances[0].closed
     assert any("automatisch beendet" in t and "Audiogeräte" in m for t, m in ctl.ui.notes)

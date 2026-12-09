@@ -67,6 +67,7 @@ STEP_LABELS = {
     "diarize": "Sprechertrennung",
     "identify": "Sprechererkennung",
     "render": "Transkript erstellen",
+    "reconstruct": "Gegenseite aus der Mikrofonspur rekonstruieren",
     "summarize": "Zusammenfassung",
 }
 # steps whose running work can be stopped immediately (the Whisper worker process)

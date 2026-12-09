@@ -82,6 +82,12 @@ class Controller:
         self._event_end: datetime | None = None
         # extra data for meta.json "recording.autostop" at the stop (set by the app: AutoStopRunner.info)
         self.stop_info: Callable[[int], dict[str, Any]] | None = None
+        # meta.json "recording.route" at the stop: switches, warnings, missing parts (set by the app: RouteRunner.info)
+        self.route_info: Callable[[int], dict[str, Any]] | None = None
+        self.route_plan: Any = None  # callrec.audio.routing.RoutePlan of the running recording's start
+        self.switches = 0  # device switches of the running recording
+        # pre-flight of the start question: () -> RoutePlan | None (Windows: callrec.audio.endpoints.topology_now)
+        self.route_preview: Callable[[], Any] | None = None
         # what happens with a stopped recording (the app asks first; default: process right away)
         self.after_stop: Callable[[Recording, str], None] | None = None
 
@@ -164,6 +170,7 @@ class Controller:
         me = self.me_provider()
         if suggestion is None:
             suggestion = self.calendar.suggest()
+        self._preview_devices(suggestion)
         decision = self.ui.ask_start(suggestion, me)
         if decision is None:
             log.info("Aufnahme abgebrochen (keine Einwilligungsbestätigung)")
@@ -205,6 +212,9 @@ class Controller:
                     started_at=started,
                 )
             )
+            plan = getattr(backend, "route_plan", None)
+            if plan is not None:
+                rec.update_meta(["recording", "route"], {"start": plan.to_dict()})
             recorder = DualTrackRecorder(
                 backend, folder, mic, loop, self.cfg.audio.gap_threshold_s, self.cfg.audio.frames_per_buffer,
                 silence_dbfs=self.cfg.autostop.silence_dbfs,
@@ -224,6 +234,8 @@ class Controller:
                 except Exception:
                     log.exception("Audio-Backend ließ sich nicht schließen")
         self.probe_endpoints = list(getattr(backend, "probe_endpoints", []) or [])
+        self.route_plan = getattr(backend, "route_plan", None)
+        self.switches = 0
         self.teams_endpoint = getattr(backend, "teams_endpoint", None)
         if self.teams_endpoint and self.teams_endpoint[0]:
             try:  # the idle detection probes this endpoint from now on, too (Teams set to a specific device)
@@ -241,8 +253,114 @@ class Controller:
         from callrec.speakers.threads import set_recording_active
 
         set_recording_active(True)  # background speaker separation uses fewer cores meanwhile
-        self.ui.notify("Aufnahme läuft", f"{decision.title}\nMikrofon: {mic.name}\nGegenseite: {loop.name}")
+        mismatch = " ".join(self.route_plan.mismatches) if self.route_plan is not None else ""
+        self.ui.notify("Aufnahme läuft", f"{decision.title}\nMikrofon: {mic.name}\nGegenseite: {loop.name}"
+                       + (f"\nAchtung: {mismatch}" if mismatch else ""))
         return True
+
+    # -- device switch during a recording (0.4.3) -------------------------------------------------
+    def current_devices(self) -> dict[str, Any]:
+        r = self.recorder
+        if r is None:
+            return {}
+        return {"mic": r.mic, "remote": r.loopback}
+
+    def switch_device(self, track: str, endpoint_id: str, name: str, *, session: int | None = None,
+                      reason: str = "", by: str = "automatic") -> tuple[bool, str]:
+        """Record ``track`` ("mic" | "remote") from the endpoint ``endpoint_id``/``name`` from now on.
+
+        Runs on the thread that started the recording (PortAudio's streams were opened there). A device
+        PortAudio already lists: only that track's stream is replaced. A device connected after the start
+        (not in PortAudio's device list - PyAudioWPatch cannot refresh it): both streams are stopped,
+        PortAudio is initialised anew and both are opened again (a gap of about a second on both tracks,
+        filled with silence - the timeline stays aligned). Returns (ok, message)."""
+        from dataclasses import replace
+
+        with self._lock:
+            recorder, backend = self.recorder, self.backend
+            if recorder is None or backend is None or (session is not None and session != self._session):
+                return False, "keine laufende Aufnahme"
+        kind = "mic" if track == "mic" else "loopback"
+        find = getattr(backend, "find_device", None)
+        dev = find(track, name, endpoint_id) if callable(find) else None
+        if dev is not None:
+            try:
+                recorder.replace_stream(track, replace(dev, kind=kind))
+                self._after_switch(track, endpoint_id, name, reason, by)
+                return True, ""
+            except Exception as exc:
+                log.warning("Umschalten von %s auf %s ohne Neuinitialisierung fehlgeschlagen: %s", track, name, exc)
+        return self._switch_reinit(recorder, backend, track, endpoint_id, name, reason, by)
+
+    def _switch_reinit(self, recorder: DualTrackRecorder, backend: CaptureBackend, track: str, endpoint_id: str,
+                       name: str, reason: str, by: str) -> tuple[bool, str]:
+        from dataclasses import replace
+
+        cur = {"mic": recorder.mic, "remote": recorder.loopback}
+        log.info("Umschalten (%s auf %s): PortAudio wird neu initialisiert", track, name)
+        recorder.suspend()
+        try:
+            backend.close()
+        except Exception:
+            log.exception("Audio-Backend ließ sich nicht schließen")
+        try:
+            new_backend = self.backend_factory()
+        except Exception as exc:
+            log.exception("PortAudio ließ sich nicht neu initialisieren")
+            self.ui.notify("Problem bei der Aufnahme", f"Audiogeräte nicht verfügbar: {exc}")
+            return False, str(exc)
+        with self._lock:
+            self.backend = new_backend
+        find = getattr(new_backend, "find_device", None)
+        want: dict[str, Any] = {}
+        for t in ("mic", "remote"):
+            k = "mic" if t == "mic" else "loopback"
+            n, e = (name, endpoint_id) if t == track else (cur[t].name.replace(" [Loopback]", ""), cur[t].endpoint_id)
+            d = find(t, n, e) if callable(find) else None
+            if d is None and t != track:
+                try:  # the other device vanished meanwhile: what the settings resolve to now
+                    m, lp = new_backend.resolve_devices(self.cfg.audio.mic_device, self.cfg.audio.loopback_device)
+                    d = m if t == "mic" else lp
+                except Exception:
+                    log.exception("Ersatzgerät für %s nicht ermittelbar", t)
+            want[t] = replace(d, kind=k) if d is not None else None
+        errors = recorder.reopen(new_backend, want)
+        if track in errors:
+            # the target did not open: at least record the old device again, if it still exists
+            old = find(track, cur[track].name.replace(" [Loopback]", ""), cur[track].endpoint_id) if callable(find) else None
+            if old is not None:
+                recorder.reopen(new_backend, {track: replace(old, kind="mic" if track == "mic" else "loopback")})
+            return False, errors[track]
+        self._after_switch(track, endpoint_id, name, reason, by)
+        return True, ""
+
+    def _after_switch(self, track: str, endpoint_id: str, name: str, reason: str, by: str) -> None:
+        self.switches += 1
+        if track == "mic":
+            self.add_probe_endpoint(endpoint_id)
+            if endpoint_id:
+                try:
+                    from callrec.detection import remembered_endpoints
+
+                    remembered_endpoints().remember(endpoint_id, name)
+                except Exception:
+                    log.debug("Teams-Gerät nicht gemerkt", exc_info=True)
+        log.info("Umgeschaltet: %s nimmt jetzt auf von %s (%s, %s)", track, name, reason or "-", by)
+
+    def _preview_devices(self, suggestion: Suggestion) -> None:
+        """Pre-flight for the start question: which microphone and which output will be recorded and
+        whether that differs from where the call app captures/renders (no PortAudio, read-only)."""
+        if self.route_preview is None:
+            return
+        try:
+            plan = self.route_preview()
+        except Exception:
+            log.debug("Gerätevorschau nicht ermittelbar", exc_info=True)
+            return
+        if plan is None:
+            return
+        suggestion.devices = "Aufgenommen wird – " + plan.preview_line()
+        suggestion.device_warning = " ".join(plan.mismatches)
 
     def stop(self, reason: str = "manual", *, session: int | None = None, by: str = "user",
              detail: str = "") -> Recording | None:
@@ -260,6 +378,7 @@ class Controller:
             if session is not None and session != self._session:
                 return None
             stopped_session = self._session
+            devices_now = {"mic": recorder.mic.to_dict(), "loopback": recorder.loopback.to_dict()}
             self._stopping += 1
             self.recorder = None
             self.current = None
@@ -285,6 +404,12 @@ class Controller:
                 info = self.stop_info(stopped_session)
             except Exception:
                 log.exception("Angaben zum automatischen Ende nicht ermittelbar")
+        route: dict[str, Any] = {}
+        if self.route_info is not None:
+            try:
+                route = self.route_info(stopped_session)
+            except Exception:
+                log.exception("Angaben zur Gerätewahl nicht ermittelbar")
         stop_entry = {"reason": reason, "reason_text": REASON_TEXT.get(reason, reason), "by": by, "at": stopped_at}
         if detail:
             stop_entry["detail"] = detail
@@ -304,6 +429,9 @@ class Controller:
                 **({"autostop": info} if info else {}),
             },
         )
+        prev_route = (rec.load_meta().get("recording") or {}).get("route") or {}
+        if route or self.switches:
+            rec.update_meta(["recording", "route"], {**prev_route, **route, "devices_at_stop": devices_now})
         log.info("Aufnahme beendet: %s (%s)%s", reason, by, f" - {detail}" if detail else "")
         self.ui.set_recording_state(False, "")
         from callrec.speakers.threads import set_recording_active
@@ -383,6 +511,9 @@ class Controller:
                 self.ui.notify("Verarbeitung fehlgeschlagen", f"{rec.folder.name}: {error}")
             return
         assert result is not None
+        if "reconstruct" in result.steps_done:
+            self.ui.notify(f"Gegenseite: {rec.title()}", result.messages[-1] if result.messages else "Fertig.")
+            return
         msg = "Transkript erstellt."
         if result.summary_skipped:
             msg += f" Zusammenfassung übersprungen: {result.summary_skipped}"
@@ -391,11 +522,16 @@ class Controller:
         elif "summarize" in result.steps_done:
             msg += " Zusammenfassung erstellt."
         self.ui.notify(f"Fertig: {rec.title()}", msg)
+        if getattr(result, "remote_missing", ""):
+            hint = (" Prüfen: Hauptfenster › Aufnahme › „Gegenseite fehlt – aus der Mikrofonspur rekonstruieren“."
+                    if "nicht aufgenommen" in result.remote_missing else "")
+            self.ui.notify("Achtung: Aufnahme unvollständig", f"{rec.title()}: {result.remote_missing}{hint}")
         if result.unassigned_speakers and self.cfg.ui.open_review_after_processing and "identify" in result.steps_done:
             self.ui.open_review(rec)
 
     # both streams dead this long (devices removed, PC was asleep): stop cleanly with what was recorded
     DEVICE_LOST_STOP_S = 10.0
+    FOLLOW_GRACE_S = 20.0
 
     def tick(self) -> list[str]:
         """Periodic health check while recording."""
@@ -404,7 +540,9 @@ class Controller:
         recorder = self.recorder
         warnings = recorder.health_warnings()
         dead = getattr(recorder, "all_streams_dead_s", lambda: 0.0)()
-        if dead >= self.DEVICE_LOST_STOP_S:
+        # following the call app to another device takes a few seconds: give it that time first
+        limit = self.DEVICE_LOST_STOP_S + (self.FOLLOW_GRACE_S if self.cfg.audio.follow_call_app else 0.0)
+        if dead >= limit:
             log.warning("Beide Audio-Streams liefern seit %.0f s nichts - Aufnahme wird beendet", dead)
             self.stop("device_lost", session=self._session, by="automatic",
                       detail="Das Aufgenommene bis dahin ist gespeichert; für den Rest bitte neu starten.")

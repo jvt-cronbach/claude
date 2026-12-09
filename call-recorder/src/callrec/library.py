@@ -68,6 +68,10 @@ class RecordingInfo:
     summary_missing: list[str] = field(default_factory=list)  # expected sections the summary lacks
     old_identification: bool = False  # speakers matched automatically under the rule of earlier versions
     capture_warnings: list[str] = field(default_factory=list)  # mic track checks (processing.identification)
+    # 0.4.3: what of the recording is missing (remote side not recorded, parts lost at a device switch)
+    missing_notes: list[str] = field(default_factory=list)
+    remote_silent: bool = False  # the remote track is essentially silent -> "aus der Mikrofonspur rekonstruieren"
+    reconstruction: str = ""  # "" | "reconstructed" | "lost" (processing.reconstruction.status)
     pinned: bool = False  # "Behalten": never deleted automatically
     removed: str = ""  # retention scope already removed ("audio" | "audio_transcript")
     removed_text: str = ""  # "Nur Zusammenfassung (Audio und Transkript gelöscht am …)"
@@ -227,8 +231,16 @@ def read_info(folder: Path) -> RecordingInfo:
         except (OSError, ValueError, KeyError):
             pass
     ident = proc.get("identification")
+    try:
+        from callrec.pipeline import missing_notes
+
+        info.missing_notes = missing_notes(meta)
+    except Exception:  # noqa: BLE001 - an odd meta.json must not break the list
+        info.missing_notes = []
+    info.reconstruction = str((proc.get("reconstruction") or {}).get("status") or "")
     if isinstance(ident, dict):
         info.capture_warnings = [str(w) for w in ((ident.get("trackcheck") or {}).get("warnings") or [])]
+        info.remote_silent = bool((ident.get("trackcheck") or {}).get("remote_missing"))
     elif rec.speakers_path.exists():
         try:
             info.old_identification = any(s.source in ("auto", "manual") and s.name
@@ -430,6 +442,12 @@ def status_description(info: RecordingInfo) -> str:
     if info.old_identification:
         parts.append("Die Sprecher wurden von einer früheren Version zugeordnet, die auch nicht eingeladene Personen "
                      "erkannt hat – „Weitere … → Sprecher neu erkennen“.")
+    for w in info.missing_notes:
+        parts.append(f"Achtung – Aufnahme unvollständig: {w}")
+    if info.reconstruction == "lost":
+        parts.append("Die Mikrofonspur enthält nur eine Stimme – die Gegenseite ist verloren.")
+    elif info.reconstruction == "reconstructed":
+        parts.append("Rekonstruiertes Transkript (aus der Mikrofonspur, unsicher) liegt im Aufnahmeordner.")
     for w in info.capture_warnings:
         parts.append(f"Mikrofon prüfen: {w}")
     return " ".join(parts)

@@ -296,6 +296,7 @@ def start_dialog_data(texts: Any, me: Person, sugg: Suggestion, error: str = "",
         "info": suggestion_text(sugg),
         "event": {"subject": ev.subject, "start": iso(ev.start), "end": iso(ev.end)} if ev else None,
         "error": error,
+        "devices": sugg.devices, "device_warning": sugg.device_warning,
     }
 
 

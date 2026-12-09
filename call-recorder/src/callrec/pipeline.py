@@ -59,6 +59,11 @@ PARALLEL_MIN_CORES = 6  # without a benchmark: parallel only from this many phys
 PAUSE_POLL_S = 5.0
 STEPS = ("finalize", "transcribe", "diarize", "identify", "render", "summarize")
 ALL_STEPS = frozenset(STEPS)
+# 0.4.3: on request only (never part of a full run): rebuild the remote side from the mic track
+EXTRA_STEPS = ("reconstruct",)
+KNOWN_STEPS = ALL_STEPS | frozenset(EXTRA_STEPS)
+RECONSTRUCT_MIN_VOICE_S = 20.0  # a voice needs this much speech on the mic track to count as a second voice
+RECONSTRUCTED_FILE = "transcript.rekonstruiert.md"
 # Named step sets, shared by the CLI, the tray and the main window (one source of truth).
 STEP_PRESETS: dict[str, frozenset[str]] = {
     "all": ALL_STEPS,
@@ -66,6 +71,7 @@ STEP_PRESETS: dict[str, frozenset[str]] = {
     "rediarize": frozenset({"diarize", "identify", "render", "summarize"}),
     "resummarize": frozenset({"summarize"}),
     "render": frozenset({"render"}),
+    "reconstruct": frozenset({"reconstruct"}),
 }
 
 
@@ -107,6 +113,20 @@ class ProcessResult:
     unassigned_speakers: int = 0
     language_note: str = ""
     transcript_warnings: list[str] = field(default_factory=list)
+    remote_missing: str = ""  # 0.4.3: (part of) the remote side is missing - told to the user
+
+
+def missing_notes(meta: dict[str, Any]) -> list[str]:
+    """What is missing of this recording (0.4.3): parts the recorder knew about (meta.json
+    ``recording.route.missing``: device switches, warnings) and a remote track found silent afterwards."""
+    from callrec.audio.routing import missing_text
+
+    rec_meta = meta.get("recording") or {}
+    out = missing_text((rec_meta.get("route") or {}).get("missing"), fmt_ts)
+    tc = (((meta.get("processing") or {}).get("identification") or {}).get("trackcheck") or {})
+    if tc.get("remote_missing"):
+        out.append(str(tc["remote_missing"]))
+    return out
 
 
 def is_cancellation(exc: BaseException) -> bool:
@@ -248,7 +268,7 @@ class Pipeline:
         self._should_cancel = should_cancel or (lambda: False)
         self._timing, self._parallel, self._mix_pending = {}, None, False
         wanted = set(steps)
-        unknown = wanted - ALL_STEPS
+        unknown = wanted - KNOWN_STEPS
         if unknown:
             raise ValueError(f"Unbekannte Schritte: {', '.join(sorted(unknown))}")
         from callrec.retention import SCOPE_AUDIO, SCOPE_AUDIO_TRANSCRIPT, pending_scope, removed_scope
@@ -274,7 +294,7 @@ class Pipeline:
         started = time.monotonic()
         steps_s: dict[str, float] = {}
         try:
-            for step in STEPS:
+            for step in (*STEPS, *EXTRA_STEPS):
                 if step not in wanted:
                     continue
                 if should_cancel is not None and should_cancel():
@@ -1239,7 +1259,12 @@ class Pipeline:
             ts_format=tc.timestamp_format, join_gap=join_gap, version_note=f"v{n}{preset}",
             language_note=lang_note, warnings=warnings, self_line=self_track_line(utterances, speakers),
             capture_notes=list((ident.get("trackcheck") or {}).get("warnings") or []),
+            missing_notes=missing_notes(meta),
         )
+        notes = missing_notes(meta)
+        if notes:
+            result.remote_missing = " ".join(notes)
+            log.warning("%s: Aufnahme unvollständig: %s", rec.folder.name, result.remote_missing)
         spoken, unassigned, _silent = speaker_lists(utterances, speakers)
         result.unassigned_speakers = len(unassigned)
         # for the recording list of the main window (cheap to read, no utterances needed)
@@ -1264,6 +1289,77 @@ class Pipeline:
             if s.source == SOURCE_SELF_ECHO:
                 s.name = name
 
+    # -- 0.4.3: "Gegenseite fehlt – aus der Mikrofonspur rekonstruieren" ---------------------------------
+    def _step_reconstruct(self, rec: Recording, result: ProcessResult, progress: Callable[..., None]) -> None:
+        out = self.reconstruct_remote(rec, progress)
+        result.messages.append(out["text"])
+
+    def reconstruct_remote(self, rec: Recording, progress: Callable[..., None] = lambda f, m="": None) -> dict[str, Any]:
+        """Speaker separation on the MIC track of a recording whose remote track is missing.
+
+        If the remote voices reached the microphone acoustically (speakerphone, loudspeaker), the mic
+        track holds more than one voice: its existing transcription is then split by voice into a
+        separate, clearly labelled file (``transcript.rekonstruiert.md``) - the regular transcript stays
+        as it is. With only one voice the remote side is lost, and that is said plainly."""
+        import time
+
+        mic_asr = rec.load_asr("mic")
+        if mic_asr is None:
+            raise FileNotFoundError("Die Mikrofonspur ist noch nicht transkribiert – zuerst verarbeiten.")
+        fa = self._audio(rec)
+        t0 = time.monotonic()
+        turns: list[SpeakerTurn] = []
+        if self.c.speaker_worker is not None:
+            from callrec.speakers.threads import effective_threads
+
+            work = rec.data_dir / "reconstruct"
+            work.mkdir(parents=True, exist_ok=True)
+            raw = self.c.speaker_worker(fa.mic, effective_threads(self.cfg.diarization.num_threads), work,
+                                        lambda f: progress(0.9 * f, "Stimmen auf der Mikrofonspur trennen"))
+            turns = [SpeakerTurn(float(t["start"]), float(t["end"]), str(t["speaker"])) for t in raw.get("turns") or []]
+        elif self.c.diarizer_factory is not None:
+            samples, sr = self.c.audio_loader(fa.mic, 16000)
+            if samples.size and float(np.max(np.abs(samples))) > 1e-4:
+                turns = self.c.diarizer_factory().diarize(samples, sr, lambda f: progress(0.9 * f, "Stimmen trennen"))
+            del samples
+        else:
+            raise RuntimeError("Die Sprechertrennung ist ausgeschaltet (Einstellungen › Sprecher) – ohne sie lässt "
+                               "sich nicht prüfen, ob auf der Mikrofonspur weitere Stimmen sind.")
+        per: dict[str, float] = {}
+        for t in turns:
+            per[t.speaker] = per.get(t.speaker, 0.0) + max(0.0, t.end - t.start)
+        voices = sorted((spk for spk, secs in per.items() if secs >= RECONSTRUCT_MIN_VOICE_S), key=lambda k: -per[k])
+        info: dict[str, Any] = {"voices": len(voices), "speech_s": {k: round(v, 1) for k, v in per.items()},
+                                "at": _now_iso(), "duration_s": round(time.monotonic() - t0, 1)}
+        path = rec.folder / RECONSTRUCTED_FILE
+        if len(voices) < 2:
+            info.update(status="lost", text=(
+                "Auf der Mikrofonspur ist nur eine Stimme zu hören – die Gegenseite ist in dieser Aufnahme verloren "
+                "und lässt sich nicht rekonstruieren."))
+            rec.update_meta(["processing", "reconstruction"], info)
+            return info
+        labels = {spk: f"Stimme {i} (rekonstruiert)" for i, spk in enumerate(voices, start=1)}
+        kept = [t for t in turns if t.speaker in labels]
+        tc = self.cfg.transcript
+        utterances = assign_remote(mic_asr, kept, max_gap=tc.split_pause_s, max_len=tc.max_paragraph_s)
+        speakers = {spk: SpeakerInfo(id=spk, label=lab) for spk, lab in labels.items()}
+        if any(u.speaker == UNKNOWN for u in utterances):
+            speakers[UNKNOWN] = SpeakerInfo(id=UNKNOWN, label="Unbekannt")
+        note = ("Rekonstruiert aus der Mikrofonspur: Die Gegenseite wurde nicht direkt aufgenommen; ihre Stimmen "
+                f"kamen nur über den Raum ans Mikrofon. {len(voices)} Stimmen getrennt – eine davon ist die eigene. "
+                "Qualität und Zuordnung sind deutlich unsicherer als bei einer normalen Aufnahme.")
+        md = render_markdown(f"{rec.title()} (rekonstruiert)", rec.started_at(), rec.duration() or mic_asr.duration,
+                             rec.participants(), utterances, speakers, ts_format=tc.timestamp_format,
+                             join_gap=tc.merge_max_gap_s if tc.merge_same_speaker else None, missing_notes=[note])
+        from callrec.recording import write_text_atomic
+
+        write_text_atomic(path, md)
+        info.update(status="reconstructed", file=RECONSTRUCTED_FILE, text=(
+            f"Auf der Mikrofonspur sind {len(voices)} Stimmen – rekonstruiertes Transkript (klar gekennzeichnet) "
+            f"gespeichert: {RECONSTRUCTED_FILE}."))
+        rec.update_meta(["processing", "reconstruction"], info)
+        return info
+
     def _step_summarize(self, rec: Recording, result: ProcessResult, progress: Callable[..., None]) -> None:
         if not self.cfg.summary.enabled or self.c.summarizer_factory is None:
             result.summary_skipped = "Zusammenfassung ist deaktiviert."
@@ -1278,6 +1374,9 @@ class Pipeline:
         self._apply_self_name(rec, speakers)  # the same name as in the transcript, also after a settings change
         tc = self.cfg.transcript
         lines = render_lines(utterances, speakers, "hh:mm:ss", tc.merge_max_gap_s if tc.merge_same_speaker else None)
+        if missing_notes(rec.load_meta()):  # never a one-sided summary that reads as the whole call
+            lines = ["[Hinweis zur Aufnahme: Die Gegenseite fehlt ganz oder teilweise – vorhanden sind nur die "
+                     "eigenen Beiträge. Keine Aussagen der Gegenseite erfinden.]", *lines]
         names = list(dict.fromkeys(s.display for s in speakers.values() if s.id != UNKNOWN and not s.minor))
         start = rec.started_at()
         date = f"{start:%d.%m.%Y %H:%M}" if start else ""
@@ -1330,10 +1429,13 @@ class Pipeline:
             log.warning("%s (%s)", msg, rec.folder.name)
             result.messages.append(msg)
         served = str(llm.get("served_model") or summarizer.model_name)
+        notice = " ".join(missing_notes(rec.load_meta()))
+        if notice:
+            result.remote_missing = notice
         n, _new = write_version(rec, "summary", render_summary_md(
             rec.title(), body, served, created,
             local=bool(getattr(getattr(summarizer, "provider", None), "is_local", True)),
-            provider=str(llm.get("provider", "")),
+            provider=str(llm.get("provider", "")), notice=notice,
         ), fp, settings)
         rec.update_meta(["processing", "summary"], {**llm, "version": n, "missing_sections": missing, "finished_at": _now_iso(),
                                                     "speaker_names": speaker_names(speakers)})

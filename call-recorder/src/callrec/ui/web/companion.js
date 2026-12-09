@@ -13,15 +13,17 @@ window.addEventListener("error", e => { const x = api(); if (x && x.log_js_error
 let S = { state: null, toast: null, shape: "" };
 
 function renderIndicator() {
-  const st = S.state || {}, r = st.recording || {}, v = (st.autostop || {}).view;
-  const shape = JSON.stringify([r.on, r.title, !!v, v && v.keep_label]);
+  const st = S.state || {}, r = st.recording || {}, v = (st.autostop || {}).view, al = (st.route || {}).alert;
+  const shape = JSON.stringify([r.on, r.title, !!v, v && v.keep_label, al && [al.headline, al.can_switch]]);
   if (shape !== S.shape) {
     S.shape = shape;
-    root.classList.toggle("cd-on", !!v);
+    root.classList.toggle("cd-on", !!v || !!al);
     root.innerHTML = `<div class="line drag"><span class="rec-dot" aria-hidden="true"></span><span class="num strong" id="clk">${clock(r.elapsed)}</span><span class="t ellipsis" title="${esc(r.title)}">${esc(r.title)}</span>
         <button class="btn btn-record btn-sm" data-a="stop" tabindex="-1" aria-label="Aufnahme beenden">${I("stop")}Beenden</button></div>
       ${v ? `<div class="cd"><b id="cdh">${esc(v.headline)}</b><div class="bar"><i id="cdb"></i></div>
-        <div class="btn-row"><button class="btn btn-record btn-sm" data-a="stopnow" tabindex="-1">${I("stop")}${esc(v.stop_label || "Jetzt beenden")}</button><button class="btn btn-sm" data-a="keep" tabindex="-1">${esc(v.keep_label || "Weiter aufnehmen")}</button></div></div>` : ""}`;
+        <div class="btn-row"><button class="btn btn-record btn-sm" data-a="stopnow" tabindex="-1">${I("stop")}${esc(v.stop_label || "Jetzt beenden")}</button><button class="btn btn-sm" data-a="keep" tabindex="-1">${esc(v.keep_label || "Weiter aufnehmen")}</button></div></div>`
+        : al ? `<div class="cd route-alert" role="alert"><b>${esc(al.headline)}</b>
+        ${al.can_switch ? `<div class="btn-row"><button class="btn btn-primary btn-sm" data-a="route-switch" tabindex="-1">Umschalten</button></div>` : ""}</div>` : ""}`;
   }
   const c = document.getElementById("clk"); if (c) c.textContent = clock(r.elapsed);
   if (v) { const hd = document.getElementById("cdh"); if (hd) hd.textContent = v.headline; const b = document.getElementById("cdb"); if (b) b.style.width = `${Math.max(0, Math.min(100, v.seconds_left / 30 * 100))}%`; }
@@ -48,7 +50,7 @@ document.addEventListener("click", e => {
   const b = e.target.closest("[data-a]"); if (!b) return;
   const a = b.dataset.a;
   if (kind === "toast") { b.disabled = true; call("toast_answer", a, (S.toast || {}).id || ""); return; }
-  if (a === "stop") call("stop"); else if (a === "stopnow") call("autostop", "stop"); else if (a === "keep") call("autostop", "keep");
+  if (a === "stop") call("stop"); else if (a === "stopnow") call("autostop", "stop"); else if (a === "keep") call("autostop", "keep"); else if (a === "route-switch") call("route_switch");
 });
 // the companion windows must not answer anything from the keyboard (focus belongs to Teams)
 document.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") e.preventDefault(); }, true);

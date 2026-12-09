@@ -23,6 +23,12 @@
     state.autostop = { status: "Teams erkannt", message: "", view: { kind: "countdown", headline: `Call scheint beendet – Aufnahme endet in ${left} s`, detail: "Teams hat das Mikrofon freigegeben.", seconds_left: left, keep_label: "Weiter aufnehmen", stop_label: "Jetzt beenden" } };
     emit("state", JSON.parse(JSON.stringify(state)));
   };
+  window.__routeAlert = () => {
+    state.route = { line: "Mikrofon: Mikrofon (Magic Sound) · Gegenseite: Lautsprecher (Realtek(R) Audio)", switches: 0,
+      alert: { track: "remote", headline: "Gegenseite wird nicht aufgenommen – Ton läuft über Kopfhörer (OpenRun Pro 2 by Shokz)",
+               detail: "Aufgenommen wird „Lautsprecher (Realtek(R) Audio)“. „Umschalten“ nimmt ab sofort dort auf.", can_switch: true } };
+    emit("state", JSON.parse(JSON.stringify(state)));
+  };
   function stopRecording() {
     clearInterval(window.__recTimer);
     state = { ...state, recording: { on: false, title: "", elapsed: 0, id: "", levels: {} }, autostop: { status: "", message: "", view: null } };
@@ -53,6 +59,7 @@
       return R({ ok: true });
     },
     stop_recording: () => { stopRecording(); return R({ ok: true }); },
+    route_switch: () => { state.route = { line: "Mikrofon: Kopfhörer (OpenRun Pro 2 by Shokz) · Gegenseite: Kopfhörer (OpenRun Pro 2 by Shokz) (Teams gibt hier aus)", alert: null, switches: 1 }; emit("state", JSON.parse(JSON.stringify(state))); return R({ ok: true }); },
     autostop: (what) => { if (what === "stop") stopRecording(); if (what === "keep") { state.autostop = { status: "", message: "", view: null }; emit("state", JSON.parse(JSON.stringify(state))); } return R({ ok: true }); },
     answer: (id, result) => {
       answers.push({ id, result });

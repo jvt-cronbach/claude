@@ -193,6 +193,32 @@ def build_autostop_probe(cfg: Config, controller: Controller) -> Any:
                                       add_target=controller.add_probe_endpoint, remember=remembered.remember)
 
 
+def build_route_runner(cfg: Config, controller: Controller, post: Any, notify: Any, autostop: Any) -> Any:
+    """0.4.3: follows the call app's devices during a recording and warns when a track records nothing
+    (:mod:`callrec.routeguard`); runs on the auto-stop thread. Without Windows no topology probe (the
+    silence warnings still work)."""
+    from callrec.routeguard import RouteRunner, TopologyProbe
+
+    probe = TopologyProbe(lambda: list(cfg.detection.teams_processes)) if sys.platform == "win32" else None
+    route = RouteRunner(lambda: cfg.audio, controller, post, notify, probe=probe)
+    controller.route_info = route.info
+    autostop.route = route
+    if sys.platform == "win32":
+        controller.route_preview = lambda: route_preview(cfg)
+    return route
+
+
+def route_preview(cfg: Config) -> Any:
+    """The devices a start would record now (start question; read-only, no PortAudio). None = unknown."""
+    from callrec.audio.endpoints import E_CAPTURE, E_RENDER, topology_now
+    from callrec.audio.routing import plan
+
+    topo = topology_now(cfg.detection.teams_processes)
+    if topo is None or not topo.endpoints.get(E_CAPTURE) or not topo.endpoints.get(E_RENDER):
+        return None
+    return plan(topo, cfg.audio.mic_device, cfg.audio.loopback_device)
+
+
 UPDATE_CHECK_INTERVAL_S = 24 * 3600
 
 
@@ -308,6 +334,10 @@ def _run_tk(cfg: Config, log_file: Any, start_minimized: bool, fallback_notice: 
     controller.stop_info = autostop.info
     ui.autostop = autostop
     actions.autostop = autostop
+    route = build_route_runner(cfg, controller, ui.post, ui.notify, autostop)
+    route.attention = lambda: ui.post(lambda: window.show(activate=False))
+    ui.route = route
+    actions.route = route
     autostop.start()
 
     stop_event = threading.Event()

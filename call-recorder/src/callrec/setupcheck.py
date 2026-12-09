@@ -71,6 +71,13 @@ def check_audio(cfg: Config, resolve: Callable[[str, str], tuple[Any, Any]] | No
                      "Vollständig geprüft (Aufnahmegeräte geöffnet und wieder geschlossen).", actions=fix)
 
 
+RULE_TEXT = ("Regel: Aufgenommen wird dort, wo die Anruf-App (Teams) gerade aufnimmt und AUSGIBT – nicht einfach das "
+             "Windows-Standardgerät. Wechselt Teams während des Calls das Gerät (z.B. Headset verbunden oder Akku leer), "
+             "folgt die Aufnahme innerhalb weniger Sekunden; bleibt die Gegenseite trotz laufendem Call still, erscheint "
+             "eine deutliche Warnung mit „Umschalten“. Ein fest eingestelltes Gerät wird respektiert, aber gewarnt, wenn "
+             "Teams ein anderes nutzt.")
+
+
 def check_audio_names(cfg: Config, defaults: Callable[[], dict[str, Any]] | None) -> CheckItem:
     """Light check from the endpoint names only (no PortAudio, no device opened): which devices a
     recording would use. ``defaults()`` -> {"mic", "out", "mics", "outs"} (see
@@ -100,10 +107,12 @@ def check_audio_names(cfg: Config, defaults: Callable[[], dict[str, Any]] | None
     mic, p1 = pick(cfg.audio.mic_device, str(d.get("mic") or ""), list(d.get("mics") or []), "Mikrofon")
     out, p2 = pick(cfg.audio.loopback_device, str(d.get("out") or ""), list(d.get("outs") or []), "Wiedergabe")
     problems = [p for p in (p1, p2) if p]
-    auto = " (Windows-Kommunikationsgerät; telefoniert Teams über ein anderes, wird beim Start dieses genommen)"
-    detail = (f"Mikrofon: {mic or '–'}{auto if cfg.audio.mic_device.strip().lower() == 'auto' and mic else ''}\n"
-              f"Gegenseite (Ausgabegerät): {out or '–'}\n"
+    auto = " (Windows-Kommunikationsgerät, solange Teams kein anderes nutzt)"
+    is_auto = {k: getattr(cfg.audio, k).strip().lower() == "auto" for k in ("mic_device", "loopback_device")}
+    detail = (f"Mikrofon: {mic or '–'}{auto if is_auto['mic_device'] and mic else ''}\n"
+              f"Gegenseite (Ausgabegerät): {out or '–'}{auto if is_auto['loopback_device'] and out else ''}\n"
               + ("\n".join(problems) + "\n" if problems else "")
+              + RULE_TEXT + "\n"
               + "Nur die Gerätenamen wurden gelesen; „Geräte prüfen“ öffnet die Geräte zum vollständigen Test.")
     state = ERROR if not mic or not out else (WARN if problems else OK)
     return CheckItem("audio", title, state, detail, actions=fix)

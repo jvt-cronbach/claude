@@ -692,7 +692,13 @@ def cmd_audio_status(args: argparse.Namespace) -> int:
         st = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         st = None
-    live = audiodiag.live_listing() if args.live else None
+    live = None
+    if args.live:
+        try:
+            names = list(load_config().detection.teams_processes)
+        except Exception:  # noqa: BLE001 - a broken config.toml must not hide the device listing
+            names = ["ms-teams.exe", "Teams.exe"]
+        live = audiodiag.live_listing(process_names=names)
     if args.json:
         print(json.dumps({"status": st, "listing": live}, ensure_ascii=False, indent=2))
         return 0

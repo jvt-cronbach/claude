@@ -36,6 +36,9 @@ class Suggestion:
     participants: list[Person] = field(default_factory=list)
     message: str = ""  # info for the UI, e.g. why Graph was not used
     source: str = "manual"  # graph | cache | ics | manual
+    # 0.4.3 pre-flight: "Mikrofon: …, Gegenseite: … (Teams gibt hier aus)" and a mismatch warning
+    devices: str = ""
+    device_warning: str = ""
 
 
 class CalendarService:

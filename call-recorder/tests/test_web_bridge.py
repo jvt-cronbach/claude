@@ -384,7 +384,7 @@ def test_only_methods_are_exposed_to_the_page(loop: AppLoop, tmp_path: Path):
             params = set(inspect.signature(getattr(obj, n)).parameters)
             assert not params & {"window", "Array", "Math", "Promise", "arguments"}, (n, params)
     assert set(n for n in dir(CompanionApi) if not n.startswith("_")) == {
-        "ready", "state", "stop", "autostop", "toast_answer", "show_main", "log_js_error"}
+        "ready", "state", "stop", "autostop", "route_switch", "toast_answer", "show_main", "log_js_error"}
 
 
 def _pywebview_resolve(obj: Any, name: str) -> Any:

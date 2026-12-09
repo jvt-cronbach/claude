@@ -28,10 +28,15 @@ class RecordingOverlay:
     With an automatic end pending, a second row shows the countdown with
     "Weiter aufnehmen" / "Jetzt beenden" (read from ``autostop``, an AutoStopRunner)."""
 
-    def __init__(self, root: tk.Tk, on_stop: Callable[[], None], autostop: Any = None) -> None:
+    def __init__(self, root: tk.Tk, on_stop: Callable[[], None], autostop: Any = None, route: Any = None) -> None:
         self.root = root
         self.on_stop = on_stop
         self.autostop = autostop
+        self.route = route  # RouteRunner: "Gegenseite wird nicht aufgenommen" + "Umschalten" (0.4.3)
+        self._alert: tk.Frame | None = None
+        self._alert_label: tk.Label | None = None
+        self._alert_btn: tk.Button | None = None
+        self._alert_shown = False
         self.win: tk.Toplevel | None = None
         self._t0 = 0.0
         self._title = ""
@@ -68,6 +73,14 @@ class RecordingOverlay:
         self._stop_btn.pack(side="left", padx=(0, 6), pady=4)
         self._prompt = prompt
         self._prompt_shown = False
+        alert = tk.Frame(win, bg="#4a0000")
+        self._alert_label = tk.Label(alert, text="", fg="white", bg="#4a0000", font=("Segoe UI", 10, "bold"),
+                                     padx=10, pady=4, justify="left", wraplength=520)
+        self._alert_label.pack(side="left")
+        self._alert_btn = tk.Button(alert, text="Umschalten", command=self._switch, relief="flat", padx=8)
+        self._alert_btn.pack(side="left", padx=(4, 6), pady=4)
+        self._alert = alert
+        self._alert_shown = False
         for w in (win, row, self._label):
             w.bind("<ButtonPress-1>", self._start_drag)
             w.bind("<B1-Motion>", self._do_drag)
@@ -90,7 +103,39 @@ class RecordingOverlay:
         title = self._title if len(self._title) <= 40 else self._title[:39] + "…"
         self._label.configure(text=f"● AUFNAHME  {s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}  –  {title}")
         self._update_prompt()
+        self._update_alert()
         self.win.after(500, self._tick)
+
+    def _update_alert(self) -> None:
+        if self._alert is None or self._alert_label is None or self._alert_btn is None:
+            return
+        alert = None
+        if self.route is not None:
+            try:
+                view = self.route.view()
+                alert = view.get("alert") if view else None
+            except Exception:
+                log.debug("Gerätewarnung nicht lesbar", exc_info=True)
+        if alert is None:
+            if self._alert_shown:
+                self._alert.pack_forget()
+                self._alert_shown = False
+            return
+        self._alert_label.configure(text="⚠ " + alert["headline"])
+        if alert.get("can_switch"):
+            self._alert_btn.pack(side="left", padx=(4, 6), pady=4)
+        else:
+            self._alert_btn.pack_forget()
+        if not self._alert_shown:
+            self._alert.pack(side="top", fill="x")
+            self._alert_shown = True
+            if self.win is not None:
+                self.win.lift()
+
+    def _switch(self) -> None:
+        if self.route is not None:
+            self.route.user_switch()
+        self._update_alert()
 
     def _update_prompt(self) -> None:
         if self._prompt is None or self._prompt_label is None:
@@ -147,6 +192,7 @@ class TkUi:
         self.show_overlay = show_overlay
         self.tray: Any = None  # set by the app (TrayIcon)
         self.autostop: Any = None  # AutoStopRunner (countdown in the overlay), set by the app
+        self.route: Any = None  # RouteRunner (device warning in the overlay), set by the app
         self.on_stop_clicked: Callable[[], None] = lambda: None
         self.review_handler: Callable[[Recording], None] = lambda rec: None
         # provider that will receive the transcript (decides the consent text), set by the app
@@ -252,7 +298,7 @@ class TkUi:
                 return
             if recording:
                 if self.overlay is None:
-                    self.overlay = RecordingOverlay(self.root, self.on_stop_clicked, self.autostop)
+                    self.overlay = RecordingOverlay(self.root, self.on_stop_clicked, self.autostop, self.route)
                 self.overlay.show(title)
             elif self.overlay is not None:
                 self.overlay.hide()

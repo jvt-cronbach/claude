@@ -257,7 +257,8 @@ class LlmSummarizer:
 OllamaSummarizer = LlmSummarizer
 
 
-def render_summary_md(title: str, body: str, model: str, created: str, local: bool = True, provider: str = "") -> str:
+def render_summary_md(title: str, body: str, model: str, created: str, local: bool = True, provider: str = "",
+                      notice: str = "") -> str:
     if provider == "anthropic":
         note = (f"_Automatisch erstellt mit Claude ({model}) über die Anthropic-API am {created} – das Transkript "
                 "wurde dafür an Anthropic übertragen. Bitte vor Weitergabe prüfen._")
@@ -265,7 +266,8 @@ def render_summary_md(title: str, body: str, model: str, created: str, local: bo
         where = "lokal" if local else "auf einem entfernten, vom Nutzer freigegebenen Server"
         via = f" (Anbieter: {provider})" if provider else ""
         note = f"_Automatisch {where} erstellt mit {model}{via} am {created}. Bitte vor Weitergabe prüfen._"
-    return f"# Zusammenfassung: {title}\n\n{note}\n\n{body}\n"
+    warn = f"> **Achtung – Aufnahme unvollständig:** {notice}\n\n" if notice else ""
+    return f"# Zusammenfassung: {title}\n\n{note}\n\n{warn}{body}\n"
 
 
 def missing_sections(body: str) -> list[str]:

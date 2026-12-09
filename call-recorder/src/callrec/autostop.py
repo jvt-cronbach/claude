@@ -453,6 +453,9 @@ class AutoStopRunner:
         self._message = ""
         self._ctx: Any = None
         self._probe_used = False
+        # 0.4.3: the device follower (callrec.routeguard.RouteRunner) runs on this thread, too - one COM
+        # thread for every probe during a recording
+        self.route: Any = None
 
     # -- lifecycle -----------------------------------------------------------
     def start(self) -> None:
@@ -484,8 +487,11 @@ class AutoStopRunner:
                     self.step()
                 except Exception:  # never let the safety net die
                     log.exception("Automatisches Aufnahme-Ende: Prüfung fehlgeschlagen")
+                self.step_route()
         finally:
             self._release_probe()
+            if self.route is not None:
+                self.route.release()
             if self._ctx is not None:
                 with contextlib.suppress(Exception):
                     self._ctx.__exit__(None, None, None)
@@ -495,6 +501,17 @@ class AutoStopRunner:
         if callable(release):
             with contextlib.suppress(Exception):
                 release()
+
+    def step_route(self) -> None:
+        route = self.route
+        if route is None:
+            return
+        try:
+            if self.controller.is_recording and getattr(route, "probe", None) is not None:
+                self._enter_context()
+            route.step()
+        except Exception:  # the follower must never stop the safety net
+            log.exception("Gerätewahl während der Aufnahme: Prüfung fehlgeschlagen")
 
     # -- one poll ------------------------------------------------------------
     def _poll_probe(self, now: float) -> ProbeResult:

@@ -180,6 +180,7 @@ kbd { font: 600 11px/1 var(--font); padding: 3px 5px; border: 1px solid var(--bo
 .recbar .title { color: var(--text); font-weight: 600; }
 .recbar .grow { flex: 1; min-width: 0; }
 .recbar.warn { background: var(--warn-subtle); color: var(--warn-text); border-bottom-color: var(--warn-mark); }
+.recbar.err { background: var(--err-subtle); border-bottom-color: var(--err); }
 .rec-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--rec); flex: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--rec) 25%, transparent); animation: pulse 1.8s ease-in-out infinite; }
 @keyframes pulse { 50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--rec) 0%, transparent); opacity: .75; } }
 

@@ -454,6 +454,7 @@ def action_states(info: RecordingInfo, recording_now: bool, busy: bool, calendar
         "delete_audio": not busy and not recording_now and audio and info.recording_status != "recording",
         "delete_material": not busy and not recording_now and material and info.recording_status != "recording",
         "pin": True,
+        "reconstruct": info.remote_silent and not busy and not recording_now and audio and material,
     }
 
 
@@ -463,12 +464,12 @@ def disabled_reasons(info: RecordingInfo) -> dict[str, str]:
     if info.reduced:
         why = "Audio und Transkript dieser Aufnahme wurden gelöscht."
         for k in ("review", "resummarize", "retranscribe", "reprocess", "recheck", "explain", "diagnostics",
-                  "rerender", "participants",
+                  "rerender", "participants", "reconstruct",
                   "assign_event", "speaker_limit", "play", "process_now", "delete_audio", "delete_material"):
             out[k] = why
     elif not info.has_audio:
         why = "Das Audio dieser Aufnahme wurde gelöscht."
-        for k in ("retranscribe", "reprocess", "play", "process_now", "speaker_limit", "delete_audio"):
+        for k in ("retranscribe", "reprocess", "play", "process_now", "speaker_limit", "delete_audio", "reconstruct"):
             out[k] = why
     return out
 

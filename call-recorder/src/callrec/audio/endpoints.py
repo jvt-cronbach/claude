@@ -59,6 +59,7 @@ class EndpointInfo:
 class SessionInfo:
     pid: int
     state: int  # 0 inactive, 1 active, 2 expired
+    peak: float | None = None  # session peak meter 0..1 (only when asked for, None = not readable)
 
 
 def friendly_name_key() -> Any:
@@ -138,8 +139,10 @@ class CoreAudio:
         return out
 
     # -- sessions ------------------------------------------------------------
-    def sessions(self, endpoint_id: str) -> list[SessionInfo]:
-        """All audio sessions on one endpoint (PID and state)."""
+    def sessions(self, endpoint_id: str, peaks: bool = False) -> list[SessionInfo]:
+        """All audio sessions on one endpoint (PID and state). ``peaks``: also the peak meter of each
+        ACTIVE session (``IAudioMeterInformation`` queried from the session control - read-only, no
+        stream; None where the interface is not offered)."""
         from pycaw.pycaw import IAudioSessionControl2, IAudioSessionManager2
 
         API_COUNTER.add("Sessions", endpoint_id)
@@ -157,8 +160,19 @@ class CoreAudio:
             if ctl is None:
                 continue
             c2 = ctl.QueryInterface(IAudioSessionControl2)
-            out.append(SessionInfo(int(c2.GetProcessId()), int(c2.GetState())))
+            state = int(c2.GetState())
+            peak = self._peak(ctl) if peaks and state == SESSION_ACTIVE else None
+            out.append(SessionInfo(int(c2.GetProcessId()), state, peak))
         return out
+
+    @staticmethod
+    def _peak(ctl: Any) -> float | None:
+        try:
+            from pycaw.pycaw import IAudioMeterInformation
+
+            return float(ctl.QueryInterface(IAudioMeterInformation).GetPeakValue())
+        except Exception:  # E_NOINTERFACE or a vanishing session: unknown
+            return None
 
     def forget(self, endpoint_id: str) -> None:
         self._devices.pop(endpoint_id, None)
@@ -212,3 +226,76 @@ def call_app_family(names: Iterable[str], procs: Iterable[tuple[int, int, str]] 
                 nxt.append((pid, family[pid]))
         frontier = nxt
     return family
+
+
+# -- the whole picture: where does the call app capture and render? (recording start, during a recording,
+#    "audio-status --live") ---------------------------------------------------------------------------
+def read_topology(api: Any, process_names: Iterable[str], family: dict[int, str] | None = None,
+                  peaks: bool = True) -> Any:
+    """:class:`callrec.audio.routing.Topology` from ``api`` (a :class:`CoreAudio` or a fake): the active
+    capture and render endpoints, both communications defaults and every session of the call app's
+    process family (with state and peak meter). Errors of single devices make it incomplete, never fail.
+    Only during a recording, at its start and on explicit diagnostics - never in idle."""
+    from callrec.audio.routing import CallSession, Endpoint, Topology
+
+    API_COUNTER.add("Topology")
+    fam = family if family is not None else call_app_family(process_names)
+    topo = Topology(app_running=bool(fam))
+    for flow in (E_CAPTURE, E_RENDER):
+        try:
+            topo.endpoints[flow] = [Endpoint(e.id, e.name, flow) for e in api.list_endpoints(flow)]
+        except Exception as exc:
+            log.debug("Endpunkte (flow=%s) nicht lesbar: %s", flow, exc)
+            topo.endpoints[flow] = []
+            topo.complete = False
+        try:
+            topo.defaults[flow] = api.default_id(flow, E_COMMUNICATIONS) or ""
+        except Exception:
+            topo.defaults[flow] = ""
+        if not fam:
+            continue
+        for ep in topo.endpoints[flow]:
+            try:
+                infos = api.sessions(ep.id, peaks=peaks)
+            except Exception as exc:  # a device vanishing (Bluetooth): incomplete, never "gone"
+                log.debug("Sitzungen von %s nicht lesbar: %s", ep.name, exc)
+                topo.complete = False
+                with contextlib.suppress(Exception):
+                    api.forget(ep.id)
+                continue
+            for si in infos:
+                if si.pid in fam and si.state in (0, SESSION_ACTIVE):
+                    topo.sessions.append(CallSession(flow, ep.id, ep.name, fam[si.pid], si.pid,
+                                                     si.state == SESSION_ACTIVE, si.peak))
+    return topo
+
+
+def topology_now(process_names: Iterable[str], timeout: float = 6.0) -> Any:
+    """One topology read in a short-lived thread with its own COM apartment (start prompt, diagnostics).
+    None off Windows, on error or timeout. Holds :data:`PROBE_LOCK` (never two probes at once)."""
+    if sys.platform != "win32":
+        return None
+    out: dict[str, Any] = {}
+    names = list(process_names)
+
+    def work() -> None:
+        from callrec.audio.wasapi import com_initialized
+
+        if not PROBE_LOCK.acquire(timeout=timeout / 2):
+            return
+        try:
+            with com_initialized():
+                api = CoreAudio()
+                try:
+                    out["topo"] = read_topology(api, names)
+                finally:
+                    api.release()
+        except Exception as exc:  # noqa: BLE001
+            log.info("Geräte der Anruf-App nicht ermittelbar: %s", exc)
+        finally:
+            PROBE_LOCK.release()
+
+    t = threading.Thread(target=work, name="topology", daemon=True)
+    t.start()
+    t.join(timeout)
+    return out.get("topo")

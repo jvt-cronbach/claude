@@ -35,7 +35,8 @@ geschieht nie automatisch.
 7. [Erster Start und Bedienung](#7-erster-start-und-bedienung)
    (7a. [Das Hauptfenster](#7a-das-hauptfenster), 7b. [Automatisches Ende einer Aufnahme](#7b-automatisches-ende-einer-aufnahme),
    7c. [Nach der Aufnahme](#7c-nach-der-aufnahme), 7d. [Neue Oberfläche (Vorschau)](#7d-neue-oberfläche-vorschau),
-   7e. [Call-Erkennung: was im Leerlauf abgefragt wird](#7e-call-erkennung-was-callrecorder-im-leerlauf-abfragt--und-was-nicht))
+   7e. [Call-Erkennung: was im Leerlauf abgefragt wird](#7e-call-erkennung-was-callrecorder-im-leerlauf-abfragt--und-was-nicht),
+   7f. [Gerätewahl: wo Teams aufnimmt und ausgibt](#7f-gerätewahl-wo-teams-aufnimmt-und-ausgibt-seit-043))
 8. [Sprecher zuordnen und Stimmprofile](#8-sprecher-zuordnen-und-stimmprofile)
 9. [Transkript schrittweise verbessern](#9-transkript-schrittweise-verbessern)
 10. [Zusammenfassung an SharePoint übergeben](#10-zusammenfassung-an-sharepoint-übergeben)
@@ -122,8 +123,10 @@ die Embeddings der Sprecher dieses Gesprächs (für die spätere Zuordnung); lö
 3. **Einwilligung bestätigen** → Aufnahme läuft. Ein roter Balken oben rechts und das rote
    Tray-Symbol zeigen das deutlich an.
 4. **Aufnahme:** Zwei getrennte Spuren über WASAPI, ohne virtuellen Audiotreiber:
-   - Ihr Mikrofon (Standard: Windows-Standardgerät für *Kommunikation*),
-   - ein Loopback-Mitschnitt des Ausgabegeräts (Headset) = die Gegenseite.
+   - Ihr Mikrofon und
+   - ein Loopback-Mitschnitt des Ausgabegeräts = die Gegenseite –
+   jeweils **dort, wo Teams gerade aufnimmt bzw. ausgibt** (ohne Teams-Sitzung: Windows-Standardgerät
+   für *Kommunikation*). Wechselt Teams während des Calls das Gerät, folgt die Aufnahme (Abschnitt 7f).
    Beide Spuren werden fortlaufend auf die Festplatte geschrieben (absturzsicher; bei einem
    Absturz geht höchstens die letzte ~2 Sekunden verloren).
    **Ende:** von Hand (Schaltfläche, roter Balken, Tastenkürzel, Tray) oder – wenn das Gespräch vorbei
@@ -722,6 +725,46 @@ selbst, wenn die App weg ist oder sich nicht mehr meldet. Fallen während einer 
 aus (getrennt, Ruhezustand), endet die Aufnahme nach 10 s sauber; fällt nur eins aus, läuft die andere Spur
 weiter und die ausgefallene bleibt still (die Spuren bleiben deckungsgleich; ein Ersatzgerät wird nicht
 automatisch geöffnet).
+
+### 7f. Gerätewahl: wo Teams aufnimmt und ausgibt (seit 0.4.3)
+
+**Regel:** Aufgenommen werden das Mikrofon, über das Teams gerade **aufnimmt**, und das Ausgabegerät, über
+das Teams gerade **ausgibt** – nicht einfach die Windows-Standardgeräte. Entscheidend ist eine *aktive*
+Audiositzung von Teams (bzw. eines von Teams gestarteten Hilfsprozesses); Teams hält auf mehreren Geräten
+ruhende Sitzungen, die zählen nicht. Hat Teams aktive Wiedergabe-Sitzungen auf mehreren Geräten (z. B.
+ein Benachrichtigungston über die Lautsprecher), gewinnt das Gerät, das zum Teams-Mikrofon gehört
+(gleicher Gerätename in Klammern, z. B. „Kopfhörer (OpenRun Pro 2 by Shokz)“), dann das bisher
+aufgenommene, dann eines mit Ton, dann der Standard. Ohne Teams-Sitzung (Aufnahme vor dem Beitreten,
+Teams läuft nicht, Abfrage fehlgeschlagen) gilt wie bis 0.4.2 das Windows-Standardgerät für Kommunikation.
+
+**Während der Aufnahme** prüft CallRecorder alle 2 s (nur lesend, ohne ein Gerät zu öffnen), wo Teams
+aufnimmt und ausgibt. Sieht es Teams zweimal hintereinander auf einem anderen Gerät – z. B. weil das
+Headset nach dem Beitreten verbunden wurde oder sein Akku leer ist –, schaltet es die betroffene Spur um.
+Ein erst nach dem Start verbundenes Gerät kennt die Audiobibliothek noch nicht; dann werden beide Spuren
+kurz angehalten und neu geöffnet (etwa eine Sekunde Lücke auf beiden Spuren). Lücken werden mit Stille
+gefüllt, beide Spuren bleiben deckungsgleich. Ein Klingelton auf dem „sekundären Klingelgerät“ vor dem
+Beitreten löst keinen Wechsel aus.
+
+**Warnung:** Ist die Gegenseite 25 s still (`audio.remote_silence_alert_s`), während Teams auf einem
+anderen Gerät Ton ausgibt oder am Mikrofon ein Gespräch läuft, erscheint im roten Aufnahmebalken, im
+Hauptfenster und als Benachrichtigung **„Gegenseite wird nicht aufgenommen – Ton läuft über …“** mit
+**„Umschalten“**. Die Warnung bleibt stehen, bis wieder Ton ankommt. Dasselbe gilt für das Mikrofon.
+Ein in den Einstellungen **fest gewähltes** Gerät wird nie automatisch gewechselt; nutzt Teams ein anderes,
+warnen Startfrage und Aufnahmebalken („Teams gibt über … aus, eingestellt ist …“).
+
+**Nachher:** Jeder Wechsel und jede Warnung steht mit Uhrzeit in `meta.json` (`recording.route`). Fehlt
+ein Teil der Gegenseite, steht „Achtung – Aufnahme unvollständig: Gegenseite fehlt von … bis …“ oben im
+Transkript, in der Zusammenfassung und in den Aufnahmedetails. Ist die Spur der Gegenseite nach der
+Transkription im Wesentlichen still, obwohl am Mikrofon lange gesprochen wurde, meldet CallRecorder das
+nach der Verarbeitung ausdrücklich. *Weitere … → Gegenseite fehlt – aus der Mikrofonspur rekonstruieren*
+trennt dann die Stimmen der Mikrofonspur: Waren die anderen über Lautsprecher/Freisprechgerät im Raum
+zu hören, entsteht `transcript.rekonstruiert.md` (deutlich gekennzeichnet, unsicherer); ist dort nur eine
+Stimme, sagt CallRecorder klar, dass die Gegenseite verloren ist.
+
+**Nicht gewählt (und warum):** *Prozess-Loopback* (Windows-Funktion, die nur den Ton von Teams aufnimmt,
+egal über welches Gerät) wäre am genauesten, braucht aber einen eigenen, hier nicht unter Windows
+testbaren Audio-Client; vorgemerkt für eine spätere Version, nur mit automatischer Prüfung und Rückfall.
+*Alle Ausgabegeräte gleichzeitig aufnehmen* würde fremden Ton (Musik, Systemklänge) mitschneiden.
 
 ### 7b. Automatisches Ende einer Aufnahme
 
@@ -1359,7 +1402,9 @@ Wichtige Einstellungen:
 | `general.user_name` | leer | Ihr Name im Transkript (leer = aus Microsoft-Konto) |
 | `general.recordings_dir` | leer | Ablage (leer = `%USERPROFILE%\Anrufaufnahmen`; bitte nicht in OneDrive) |
 | `audio.mic_device` | `auto` | `auto` = Gerät, das Teams gerade nutzt, sonst Windows-Standard für Kommunikation; oder (Teil des) Gerätenamens |
-| `audio.loopback_device` | `auto` | dasselbe für das Ausgabegerät (Headset) |
+| `audio.loopback_device` | `auto` | dasselbe für das Ausgabegerät: wo Teams gerade **ausgibt** (Abschnitt 7f) |
+| `audio.follow_call_app` | `true` | während der Aufnahme dem Gerätewechsel der Anruf-App folgen (nur Geräte auf `auto`) |
+| `audio.remote_silence_alert_s` / `audio.alert_sound` | `25` / `false` | Warnung „Gegenseite wird nicht aufgenommen“ nach so vielen Sekunden Stille trotz laufendem Call; optional mit Signalton |
 | `audio.format` | `flac` | `flac` oder `opus` |
 | `transcription.model` | `auto` | `auto` = `large-v3` mit NVIDIA-GPU, sonst `large-v3-turbo`; oder fest z. B. `large-v3`, `medium` |
 | `transcription.device` | `auto` | `auto` (NVIDIA-GPU nur wenn nutzbar, sonst direkt CPU), `cuda` (mit CPU-Rückfall) oder `cpu` |
@@ -1473,9 +1518,12 @@ Zuerst ins Protokoll schauen: Hauptfenster *Datei → Protokolldatei öffnen*. F
 gibt es zusätzlich `data\asr_mic.log` / `data\asr_remote.log` im Aufnahmeordner.
 
 **Gegenseite ist stumm / falsches Gerät.** CallRecorder schneidet das Ausgabegerät mit, auf
-dem Teams aktiv spielt, sonst das Windows-Standardgerät für *Kommunikation*. Stellt Teams
-ein anderes Gerät ein als Windows, das Gerät unter *Einstellungen → Ausgabegerät* fest
-wählen. `callrec devices` zeigt die erkannten Geräte und die Auswahl.
+dem Teams aktiv ausgibt, sonst das Windows-Standardgerät für *Kommunikation*, und folgt Teams
+während der Aufnahme (Abschnitt 7f). Erscheint trotzdem „Gegenseite wird nicht aufgenommen“:
+„Umschalten“ klicken. `callrec audio-status --live` zeigt, wo Teams gerade aufnimmt und ausgibt
+und welche Geräte eine Aufnahme nähme. Fehlt die Gegenseite in einer fertigen Aufnahme: *Weitere … →
+Gegenseite fehlt – aus der Mikrofonspur rekonstruieren* (nur möglich, wenn die Stimmen der Gegenseite
+über Lautsprecher/Freisprechgerät auch am Mikrofon ankamen).
 Bluetooth-Headsets haben zwei Ausgabegeräte („Kopfhörer“ und „Headset … Hands-Free“); im
 Gespräch nutzt Teams meist das *Hands-Free*-Gerät.
 
@@ -1636,6 +1684,7 @@ Aufbau (`src/callrec/`):
 | `audio/capture.py` | plattformunabhängiger Zwei-Spur-Rekorder, Lückenfüllung, Zeitbasis |
 | `audio/wavwriter.py` | absturzsichere WAV-Datei mit periodischem Header-Update, Reparatur |
 | `audio/wasapi.py` | **Windows:** PyAudioWPatch (WASAPI/Loopback), pycaw (Standardgeräte, Teams-Sitzungen) |
+| `audio/routing.py`, `routeguard.py` | Gerätewahl nach der Anruf-App (Aufnahme und Wiedergabe), Folgen und Warnungen während der Aufnahme (0.4.3) |
 | `audio/finalize.py` | FLAC/Opus, Mix, Laden/Resampling |
 | `calendar/` | Graph (MSAL, DPAPI-Cache), `.ics`, Terminauswahl, Offline-Cache |
 | `consent.py` | Einwilligungs-Gate |

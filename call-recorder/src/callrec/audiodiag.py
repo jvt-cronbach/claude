@@ -46,14 +46,26 @@ def own_pids() -> set[int]:
     return pids
 
 
-def live_listing(timeout: float = 15.0, api_factory: Any = None) -> dict[str, Any]:
-    """{"at", "endpoints": [{flow, name, id, state, default_for, sessions: [{pid, process, parent, state, own}]}],
-    "errors"} - collected in its own thread (own COM apartment)."""
+def live_listing(timeout: float = 15.0, api_factory: Any = None, process_names: list[str] | None = None,
+                 family: dict[int, str] | None = None) -> dict[str, Any]:
+    """{"at", "endpoints": [{flow, name, id, state, default_for, sessions: [{pid, process, parent, state, own,
+    call_app, peak}]}], "route": {...}, "errors"} - collected in its own thread (own COM apartment).
+
+    0.4.3: sessions of the call app (``process_names`` and the processes they started) are marked, with
+    the peak meter of active ones, and "route" says which devices a recording would take now and why."""
     out: dict[str, Any] = {"at": datetime.now().isoformat(timespec="seconds"), "endpoints": [], "errors": []}
     if sys.platform != "win32" and api_factory is None:
         out["errors"].append("Nur unter Windows verfügbar.")
         return out
     mine = own_pids()
+    if family is None:
+        try:
+            from callrec.audio.endpoints import call_app_family
+
+            family = call_app_family(process_names or [])
+        except Exception:  # noqa: BLE001
+            family = {}
+    fam = family
 
     def work() -> None:
         from callrec.audio.endpoints import PROBE_LOCK
@@ -83,14 +95,20 @@ def live_listing(timeout: float = 15.0, api_factory: Any = None) -> dict[str, An
                               "default_for": defaults.get(e.id, []), "sessions": []}
                         if e.state == 1:
                             try:
-                                for s in api.sessions(e.id):
+                                try:
+                                    infos = api.sessions(e.id, peaks=True)
+                                except TypeError:  # an API without peak meters
+                                    infos = api.sessions(e.id)
+                                for s in infos:
                                     name, parent = _proc_name(s.pid)
                                     ep["sessions"].append({"pid": s.pid, "process": name, "parent": parent,
                                                            "state": SESSION_STATE.get(s.state, str(s.state)),
-                                                           "own": s.pid in mine})
+                                                           "own": s.pid in mine, "call_app": s.pid in fam,
+                                                           "peak": getattr(s, "peak", None)})
                             except Exception as exc:  # noqa: BLE001
                                 out["errors"].append(f"{e.name}: {exc}")
                         out["endpoints"].append(ep)
+                out["route"] = _route_now(out["endpoints"], defaults, fam)
             finally:
                 api.release()
 
@@ -106,6 +124,27 @@ def live_listing(timeout: float = 15.0, api_factory: Any = None) -> dict[str, An
     if t.is_alive():
         out["errors"].append("Windows hat nicht rechtzeitig geantwortet.")
     return out
+
+
+def _route_now(endpoints: list[dict[str, Any]], defaults: dict[str, list[str]], fam: dict[int, str]) -> dict[str, Any]:
+    """What a recording started now would take (the rule of :func:`callrec.audio.routing.plan`)."""
+    from callrec.audio.routing import CallSession, Endpoint, Topology, plan
+
+    topo = Topology(app_running=bool(fam))
+    for ep in endpoints:
+        flow = E_CAPTURE if ep["flow"] == "capture" else E_RENDER
+        if ep["state"] != "aktiv":
+            continue
+        topo.endpoints.setdefault(flow, []).append(Endpoint(ep["id"], ep["name"], flow))
+        if "communications" in ep["default_for"]:
+            topo.defaults[flow] = ep["id"]
+        for s in ep["sessions"]:
+            if s.get("call_app") and s["state"] in ("AKTIV", "inaktiv"):
+                topo.sessions.append(CallSession(flow, ep["id"], ep["name"], fam.get(s["pid"], s["process"]), s["pid"],
+                                                 s["state"] == "AKTIV", s.get("peak")))
+    p = plan(topo)
+    return {"line": p.preview_line(), "mic_why": p.mic.why if p.mic else "", "remote_why": p.remote.why if p.remote else "",
+            "teams_running": bool(fam)}
 
 
 def _age(s: float) -> str:
@@ -177,11 +216,27 @@ def listing_lines(d: dict[str, Any]) -> list[str]:
                     continue
                 par = f", gestartet von {s['parent']}" if s.get("parent") else ""
                 own = "  << CallRecorder" if s.get("own") else ""
-                lines.append(f"    {s['state']:<8} PID {s['pid']:<6} {s['process']}{par}{own}")
+                app = "  << Anruf-App" if s.get("call_app") else ""
+                peak = s.get("peak")
+                lvl = f", Pegel {peak:.3f}" if isinstance(peak, float) and s["state"] == "AKTIV" else ""
+                lines.append(f"    {s['state']:<8} PID {s['pid']:<6} {s['process']}{par}{lvl}{own}{app}")
         active = [(e["name"], s) for e in d.get("endpoints") or [] if e["flow"] == flow
                   for s in e["sessions"] if s["state"] == "AKTIV"]
         lines.append("  -> aktive Sitzungen: " + (", ".join(f"{s['process']} ({s['pid']}) auf {n}" for n, s in active)
                                                  or "keine"))
+        mine_app = [(e["name"], s) for e in d.get("endpoints") or [] if e["flow"] == flow
+                    for s in e["sessions"] if s.get("call_app") and s["state"] != "abgelaufen"]
+        what = "nimmt auf" if flow == "capture" else "gibt aus"
+        lines.append(f"  -> Anruf-App ({what}): " + (", ".join(f"{n} ({s['state']})" for n, s in mine_app)
+                                                     or "keine Sitzung"))
+    route = d.get("route")
+    if route:
+        lines.append("")
+        lines.append("Eine Aufnahme jetzt nähme auf (Regel: wo die Anruf-App gerade aufnimmt/ausgibt, sonst "
+                     "Windows-Standard für Kommunikation):")
+        lines.append(f"  {route['line']}")
+        if not route.get("teams_running"):
+            lines.append("  (Teams läuft nicht – Windows-Standardgeräte)")
     if d.get("errors"):
         lines.append("")
         lines.append("Fehler (Liste evtl. unvollständig): " + "; ".join(d["errors"]))

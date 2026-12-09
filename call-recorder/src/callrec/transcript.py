@@ -101,9 +101,12 @@ def render_markdown(
     warnings: list[str] | None = None,
     self_line: str = "",
     capture_notes: list[str] | None = None,
+    missing_notes: list[str] | None = None,
 ) -> str:
     names = display_names(speakers)
     parts = [f"# Transkript: {title}", ""]
+    for note in missing_notes or []:  # 0.4.3: first, so nobody reads a one-sided transcript as complete
+        parts.append(f"- **Achtung – Aufnahme unvollständig:** {note}")
     if start is not None:
         parts.append(f"- **Datum:** {WEEKDAYS[start.weekday()]}, {start:%d.%m.%Y, %H:%M} Uhr")
     parts.append(f"- **Dauer:** {fmt_ts(duration_s)}")

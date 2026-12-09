@@ -1,18 +1,18 @@
 {
   "schema": 1,
-  "version": "0.4.2",
+  "version": "0.4.3",
   "commit": "a48c9798d94efe5f640996f5f37f01d4d347b26b",
-  "date": "2026-11-30",
+  "date": "2026-12-09",
   "notes": [
-    "Im Leerlauf fasst CallRecorder das eingebaute Mikrofon nicht mehr an: Die Call-Erkennung fragt nur noch das Windows-Standardgerät für Kommunikation ab (z. B. das Headset) – und nur, solange Teams läuft. Ohne laufendes Teams wird nur noch einmal pro Minute nachgesehen, ob Teams gestartet wurde, ganz ohne Audio-Abfrage.",
-    "Die Abfrage läuft alle 15 s statt alle 3 s (ein erkannter Call wird nach 3 s bestätigt), pausiert während einer Aufnahme und 30 s nach dem Aufwachen aus dem Ruhezustand. Neue Einstellung „Wie ein Call erkannt wird“: Audio (Standard), Nur Kalender (keine Audio-Abfrage, Erinnerung nur bei Online-Terminen) oder Aus. Ein- und Ausschalten wirkt sofort, auch im klassischen Fenster (Einstellungen › Aufnahme-Ende).",
-    "Ist Teams auf ein anderes Mikrofon als das Kommunikationsgerät eingestellt, merkt sich CallRecorder dieses Gerät, sobald Teams dort während einer Aufnahme gesehen wurde, und fragt es danach ebenfalls ab. Die Kalender-Erinnerung funktioniert unabhängig davon.",
-    "Beim Start und beim Öffnen der Einstellungen werden die Audiogeräte nicht mehr geöffnet – es werden nur ihre Namen gelesen. Der vollständige Gerätetest läuft nur noch auf „Geräte prüfen“ (Einrichtung) und beim Start einer Aufnahme.",
-    "Aufräumen garantiert: Audiogeräte werden bei jedem Abbruch und Fehler wieder freigegeben; ein Wächter prüft im Leerlauf, dass nichts mehr offen ist, schließt Übriggebliebenes und meldet es einmal. Fallen während einer Aufnahme beide Geräte aus (getrennt, Ruhezustand), wird die Aufnahme nach 10 s sauber beendet – das Aufgenommene bleibt.",
-    "Keine verwaisten Hintergrundprozesse mehr: Transkriptions- und Sprecher-Prozesse beenden sich selbst, wenn die App weg ist oder sich nicht mehr meldet; übrig gebliebene Prozesse werden im Leerlauf und beim Start (nach einem Absturz) erkannt und beendet – nur die eigenen dieser Installation.",
-    "Neue Oberfläche: Die Aufnahme-Anzeige und das Fenster „Call erkannt“ werden erst bei Bedarf erstellt und danach wieder geschlossen (weniger Hintergrundprozesse); die Aufnahme-Anzeige fragt nichts mehr ab, solange sie versteckt ist.",
-    "Termin wählen: Die Liste „Anderer Termin“ zeigt jetzt alle Termine des Tages vollständig lesbar – zweizeilig, scrollbar, mit Filterfeld und Tastatursteuerung; ebenso „Termin zuordnen“ und die Terminauswahl im klassischen Fenster.",
-    "Audio-Diagnose (Einrichtung › Audio-Diagnose bzw. callrec audio-status): was CallRecorder gerade an Audiogeräten hält, welches Gerät wie oft abgefragt wird, laufende Arbeitsprozesse – und auf Wunsch eine Liste aller Audiogeräte mit ihren Sitzungen."
+    "Gegenseite wird nicht mehr unbemerkt verpasst: Bisher wurde die Gegenseite vom Ausgabegerät aufgenommen, das beim Start galt. Wurde während des Calls ein Headset verbunden (oder ging sein Akku aus) und Teams wechselte auf ein anderes Gerät, nahm die Aufnahme weiter das alte, nun stille Gerät auf – die Gegenseite fehlte, ohne Hinweis.",
+    "Gerätewahl nach der Anruf-App: Mikrofon UND Gegenseite werden dort aufgenommen, wo Teams gerade aufnimmt bzw. ausgibt (aktive Sitzung, bei mehreren das zum Mikrofon passende Gerät); ohne Teams-Sitzung wie bisher das Windows-Standardgerät für Kommunikation.",
+    "Während der Aufnahme folgt CallRecorder der Anruf-App: Wechselt Teams das Gerät (Headset verbunden, Akku leer, anderer Lautsprecher in Teams gewählt), wird nach wenigen Sekunden umgeschaltet. Beide Spuren bleiben zeitlich deckungsgleich; die kurze Lücke beim Umschalten wird mit Stille gefüllt und in den Aufnahmedetails vermerkt.",
+    "Deutliche Warnung, wenn eine Spur nichts aufnimmt: Ist die Gegenseite 25 s still, obwohl der Call Ton ausgibt oder am Mikrofon gesprochen wird, erscheint im roten Aufnahmebalken, im Hauptfenster und als Benachrichtigung „Gegenseite wird nicht aufgenommen – Ton läuft über …“ mit „Umschalten“ (optional mit Signalton: audio.alert_sound). Ebenso für das Mikrofon.",
+    "Fest eingestellte Geräte werden respektiert; nutzt Teams ein anderes, warnen Startfrage, Startmeldung und Aufnahmebalken, „Umschalten“ wechselt für diese Aufnahme.",
+    "Vor dem Start zeigt die Startfrage, was aufgenommen wird („Mikrofon: …, Gegenseite: … (Teams gibt hier aus)“); während der Aufnahme steht es unter den Pegelanzeigen.",
+    "Fehlt die Gegenseite ganz oder teilweise, steht das oben im Transkript, in der Zusammenfassung und in den Aufnahmedetails (von–bis); nach der Verarbeitung kommt eine Benachrichtigung statt einer stillschweigend einseitigen Zusammenfassung.",
+    "Neue Aktion „Gegenseite fehlt – aus der Mikrofonspur rekonstruieren“: trennt die Stimmen auf der Mikrofonspur. Sind dort mehrere Stimmen (z. B. Freisprechgerät, Lautsprecher), entsteht ein klar gekennzeichnetes Zusatz-Transkript; sonst wird klar gesagt, dass die Gegenseite verloren ist.",
+    "callrec audio-status --live zeigt die Aufnahme- und Wiedergabe-Sitzungen der Anruf-App je Gerät (mit Pegel) und welche Geräte eine Aufnahme jetzt nähme; die Einrichtung erklärt die Regel."
   ],
   "python": ">=3.12,<3.14"
 }

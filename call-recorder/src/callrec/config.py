@@ -37,13 +37,22 @@ class GeneralConfig:
 
 @dataclass
 class AudioConfig:
-    mic_device: str = "auto"  # "auto" = Windows default communications capture device
-    loopback_device: str = "auto"  # "auto" = default communications render device
+    # "auto" = where the call app (Teams) captures/renders right now; without a call-app session the
+    # Windows default communications device (as up to 0.4.2). See callrec.audio.routing.
+    mic_device: str = "auto"
+    loopback_device: str = "auto"
     format: str = "flac"  # flac | opus
     write_mix: bool = True
     keep_wav: bool = False
     gap_threshold_s: float = 0.5
     frames_per_buffer: int = 2048
+    # 0.4.3: during a recording follow the call app to the device it captures/renders on (headset
+    # connected mid-call ...) - only for devices set to "auto"; fixed devices get a warning instead
+    follow_call_app: bool = True
+    # remote track silent this long while the call produces sound elsewhere / a conversation runs on
+    # the mic -> prominent warning "Gegenseite wird nicht aufgenommen"
+    remote_silence_alert_s: float = 25.0
+    alert_sound: bool = False  # additionally a short system sound with that warning
 
 
 @dataclass
@@ -425,6 +434,8 @@ class Config:
             raise ConfigError("diarization.num_threads muss zwischen 0 (automatisch) und 64 liegen")
         if self.audio.gap_threshold_s <= 0:
             raise ConfigError("audio.gap_threshold_s muss > 0 sein")
+        if not 5 <= self.audio.remote_silence_alert_s <= 600:
+            raise ConfigError("audio.remote_silence_alert_s muss zwischen 5 und 600 liegen")
         if self.transcript.timestamp_format not in TIMESTAMP_FORMATS:
             raise ConfigError(f"transcript.timestamp_format muss einer von {', '.join(TIMESTAMP_FORMATS)} sein")
         if self.summary.provider not in SUMMARY_PROVIDERS:
@@ -984,7 +995,9 @@ preset = ""
 recordings_dir = ""
 
 [audio]
-# "auto" = Windows-Standardgerät für Kommunikation, sonst (Teil des) Gerätenamens.
+# "auto" = das Gerät, über das die Anruf-App (Teams) gerade aufnimmt bzw. ausgibt; ohne Teams-Sitzung das
+# Windows-Standardgerät für Kommunikation. Sonst (Teil des) Gerätenamens - fest, mit Warnung, wenn Teams
+# ein anderes Gerät nutzt.
 mic_device = "auto"
 loopback_device = "auto"
 # Zielformat nach der Aufnahme: "flac" (verlustfrei) oder "opus" (sehr klein)
@@ -993,6 +1006,11 @@ write_mix = true
 keep_wav = false
 gap_threshold_s = 0.5
 frames_per_buffer = 2048
+# Während der Aufnahme dem Gerätewechsel der Anruf-App folgen (z.B. Headset während des Calls verbunden)
+follow_call_app = true
+# Gegenseite so lange still, obwohl der Call Ton ausgibt -> deutliche Warnung (Sekunden)
+remote_silence_alert_s = 25.0
+alert_sound = false
 
 [calendar]
 # Aus der Entra-App-Registrierung (siehe README). Leer = Kalender deaktiviert.
