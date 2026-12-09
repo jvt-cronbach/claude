@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "version": "0.4.3",
-  "commit": "a48c9798d94efe5f640996f5f37f01d4d347b26b",
+  "commit": "1de244ecb0de98cf255b33e6e573524028f472f6",
   "date": "2026-12-09",
   "notes": [
     "Gegenseite wird nicht mehr unbemerkt verpasst: Bisher wurde die Gegenseite vom Ausgabegerät aufgenommen, das beim Start galt. Wurde während des Calls ein Headset verbunden (oder ging sein Akku aus) und Teams wechselte auf ein anderes Gerät, nahm die Aufnahme weiter das alte, nun stille Gerät auf – die Gegenseite fehlte, ohne Hinweis.",
