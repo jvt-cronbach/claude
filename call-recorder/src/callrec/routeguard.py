@@ -95,6 +95,11 @@ STABLE_S = 10.0  # the picture is unchanged and both tracks have a signal
 START_FAST_S = 20.0  # the first seconds of a recording: always fast
 FAST_AFTER_CHANGE = 3  # probes at FAST_S after a change
 SILENT_FAST_S = 10.0
+# review of 0.4.4: a track that has just gone silent is probed at FAST_S at once (not only after the next
+# full read): the call moving between two endpoints that are both already there (the user picks another
+# speaker in Teams) changes neither the endpoint list nor a Windows default, so the cheap check misses it
+# and the stable interval alone took up to 20 s to switch (0.4.3: 9 s)
+SILENCE_ONSET_S = 5.0
 
 
 def topo_signature(topo: Any) -> tuple[Any, ...]:
@@ -198,7 +203,11 @@ class RouteRunner:
                 self._light_sig = None
         topo = None
         failed = False
-        due = now - self._last_probe >= self.interval_s
+        rec = getattr(c, "recorder", None)
+        sil = c.silence_durations()
+        dead = rec.dead_durations() if rec is not None and hasattr(rec, "dead_durations") else {}
+        # silence or a dead stream tightens the interval immediately (not only after the next full read)
+        due = now - self._last_probe >= min(self.interval_s, self._urgent_interval(sil, dead))
         if self.probe is not None and not due and callable(self.light) \
                 and now - max(self._last_light, self._last_probe) >= self.probe_interval_s:
             self._last_light = now
@@ -227,10 +236,7 @@ class RouteRunner:
                 self._light_sig = light_signature_of(topo)
         elif self.probe is not None:
             return []  # the guard decides on fresh topologies only (silence alone is checked with them)
-        rec = getattr(c, "recorder", None)
-        sil = c.silence_durations()
         talk = rec.talk_seconds("mic", CONVERSATION_WINDOW_S) if rec is not None and hasattr(rec, "talk_seconds") else 0.0
-        dead = rec.dead_durations() if rec is not None and hasattr(rec, "dead_durations") else {}
         elapsed = c.elapsed()
         obs = Observation(elapsed_s=elapsed, silent_s=dict(sil), mic_talk_s=talk, dead_s=dead, topology=topo,
                           probe_failed=failed)
@@ -269,13 +275,22 @@ class RouteRunner:
             self._sig = sig
         if changed or eventful or any(guard.pending(t) for t in ("mic", "remote")) or not topo.complete:
             self._fast_left = FAST_AFTER_CHANGE
-        if now - self._started < START_FAST_S or any(v > 0 for v in dead.values()):
-            return self.probe_interval_s
+        if now - self._started < START_FAST_S or guard.confirming():
+            return self.probe_interval_s  # a move or a warning being confirmed: the next reads follow fast
         if self._fast_left > 0:
             self._fast_left -= 1
             return self.probe_interval_s
+        return min(self.stable_interval_s, self._urgent_interval(silent, dead))
+
+    def _urgent_interval(self, silent: dict[str, float], dead: dict[str, float]) -> float:
+        """The interval a silent track or a dead stream asks for right now (``stable`` when neither)."""
+        if any(v > 0 for v in dead.values()):
+            return self.probe_interval_s
+        # the onset only for the remote side (its loss is the incident; the user is silent whenever he listens)
+        if SILENCE_ONSET_S <= float(silent.get("remote", 0.0)) < SILENT_FAST_S:
+            return self.probe_interval_s
         if max(silent.values(), default=0.0) >= SILENT_FAST_S:
-            return min(QUIET_S, self.stable_interval_s)
+            return max(self.probe_interval_s, min(QUIET_S, self.stable_interval_s))
         return self.stable_interval_s
 
     def capture_state(self, max_age_s: float) -> Any:

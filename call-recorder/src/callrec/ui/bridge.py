@@ -116,6 +116,9 @@ class Bridge:
         core = _core(self)
         core.events.set_ready(which if which in ("main", "indicator", "toast") else "main")
         if which == "main":
+            # a (re)loaded page starts as visible and reports document.hidden itself: a "hidden" left over
+            # from the page before a reload would otherwise stop the live state for the shown window for good
+            core.page_hidden = False
             core.page_ready.set()
             from callrec.ui.webapp import clear_start_marker
 

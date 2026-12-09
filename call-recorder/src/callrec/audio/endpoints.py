@@ -280,7 +280,7 @@ class FamilyCache:
     ``unknown_refresh_s``. ``listings`` counts the process listings (budget tests, ``callrec perf``)."""
 
     def __init__(self, rows: Any = None, clock: Any = None, max_age_s: float = 60.0,
-                 unknown_refresh_s: float = 10.0) -> None:
+                 unknown_refresh_s: float = 4.0) -> None:
         import time
 
         self.rows = rows or process_rows

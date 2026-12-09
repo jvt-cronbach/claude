@@ -55,6 +55,10 @@ log = logging.getLogger(__name__)
 MODES = ("audio", "calendar_only", "off")
 RESUME_PAUSE_S = 30.0
 CONFIRM_DELAY_S = 3.0
+# review of 0.4.4: a failed probe (Bluetooth profile switch, audio service restart) is "unknown" - it keeps the
+# "call active" signal for this many rounds instead of dropping it: dropping it resumed the paused processing
+# for a few seconds mid-call and ended a "Trotzdem jetzt verarbeiten" of the user
+UNKNOWN_KEEP_ROUNDS = 3
 CALENDAR_INTERVAL_S = 300.0
 REMEMBER_MAX = 3
 
@@ -226,6 +230,7 @@ class DetectionService:
         self._last_calendar = float("-inf")
         self._resumed_at = float("-inf")
         self._active_rounds = 0
+        self._unknown_rounds = 0
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -337,21 +342,26 @@ class DetectionService:
                 st.state = "Teams läuft nicht – keine Audio-Abfrage"
                 self._release_api()
                 self._active_rounds = 0
+                self._unknown_rounds = 0
                 interval = float(d.idle_interval_s)
             else:
                 res = self._probe(family)
                 if res is None:  # another probe running / error: unknown, try again next round
                     active = False
                     teams = None  # unknown: neither a new call nor the end of one (Bluetooth switch ...)
+                    self._unknown_rounds += 1
                 else:
                     active = res
                     teams = res
+                    self._unknown_rounds = 0
                 self._active_rounds = self._active_rounds + 1 if active else 0
                 if active and self._active_rounds == 1:
                     self.on_call_suspected()
                     interval = CONFIRM_DELAY_S
                 st.state = "Teams läuft – Abfrage des Kommunikationsgeräts"
-            self.set_call_active(active)
+            # unknown for a round or two: the processing keeps its state (see UNKNOWN_KEEP_ROUNDS)
+            if not res_unknown_keeps(self._unknown_rounds if family else 0):
+                self.set_call_active(active)
         st.interval_s = interval
         prompt = self.detector.update(self.wall(), teams, recording, events)
         if prompt is not None:
@@ -444,6 +454,10 @@ class DetectionService:
             return None
         finally:
             PROBE_LOCK.release()
+
+
+def res_unknown_keeps(unknown_rounds: int) -> bool:
+    return 0 < unknown_rounds <= UNKNOWN_KEEP_ROUNDS
 
 
 def _real_api() -> Any:

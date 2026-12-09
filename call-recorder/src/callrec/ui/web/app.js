@@ -1492,6 +1492,7 @@ async function boot() {
     const [route, page] = String(r.route || "home").split("/");
     await go(route || "home", { page: page || undefined });
     for (const d of r.dialogs || []) HANDLERS.dialog(d);
+    if (document.hidden) call("page_visible", false);  // loaded while hidden: Python waits for it to be shown
   } else {
     render();
     showError((r && r.error) || "Die Verbindung zum Programm fehlt.");

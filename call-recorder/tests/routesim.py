@@ -431,6 +431,120 @@ def incident(seed: int, duration_s: int = 600, peaks_readable: bool = True, foll
     return res
 
 
+# ---------------------------------------------------------------------------------------------------------
+# review of 0.4.4: the call moves although no device is added and no Windows default changes (the cheap
+# check every 2 s sees nothing), Teams restarts with new PIDs, a new Teams helper process takes over
+# ---------------------------------------------------------------------------------------------------------
+TEAMS_NEW, TEAMS_HELPER = 5011, 5012
+
+
+def moved(seed: int, kind: str = "render", follow: bool = True, duration_s: int = 2400) -> Result:
+    """The headset is there from the start and Teams uses it; at a random moment Teams moves:
+
+    * ``render``: only the sound, to the dock (the user picks another speaker in Teams);
+    * ``both``: microphone to the webcam and sound to the dock;
+    * ``restart``: Teams restarts with NEW process ids on the same headset (must move nothing);
+    * ``restart_move``: Teams restarts with new process ids and comes back on webcam + dock;
+    * ``helper``: a NEW Teams child process (not in the cached process family) takes over on webcam + dock.
+
+    The process family comes from the real :class:`callrec.audio.endpoints.FamilyCache` (fake process list)."""
+    from callrec.audio.endpoints import FamilyCache
+
+    rng = random.Random(seed)
+    world = World(rng, [WEBCAM, ARRAY, SHOKZ], [SHOKZ, SPK, HPUSB], SHOKZ, SHOKZ, rng.random() < 0.7)
+    _base_sessions(world)
+    rows = [(1, 0, "System"), (TEAMS, 1, "ms-teams.exe"), (TEAMS_WEBVIEW, TEAMS, "msedgewebview2.exe"),
+            (SYSTEM, 1, "audiodg.exe"), (BROWSER, 1, "chrome.exe")]
+    clock = [0.0]
+    cache = FamilyCache(rows=lambda: list(rows), clock=lambda: clock[0])
+    world.topology = lambda: read_topology(world.api(), ["ms-teams.exe"], family_cache=cache)  # type: ignore[method-assign]
+    cfg = AudioConfig()
+    cfg.follow_call_app = follow
+    ctl = Ctl(SHOKZ, SHOKZ)
+    runner = _runner(ctl, world, cfg, clock)
+    res = Result(f"moved-{kind}", seed)
+    at = rng.randint(120, duration_s - 300)
+    mic_at, ren_at = SHOKZ, SHOKZ
+    for sec in range(duration_s):
+        now = float(sec)
+        clock[0] = ctl.t = now
+        if sec == at:
+            if kind in ("restart", "restart_move", "helper"):
+                pid = TEAMS_HELPER if kind == "helper" else TEAMS_NEW
+                if kind == "helper":
+                    rows.append((TEAMS_HELPER, TEAMS, "ms-teams.exe"))
+                else:  # the old Teams is gone, the new one starts
+                    rows[:] = [r for r in rows if r[0] not in (TEAMS, TEAMS_WEBVIEW)] + [(TEAMS_NEW, 1, "ms-teams.exe")]
+                    world.sessions = [s for s in world.sessions if s.pid not in (TEAMS, TEAMS_WEBVIEW)]
+                for s in world.sessions:
+                    if s.pid in (TEAMS, TEAMS_WEBVIEW):
+                        s.active = False
+                mic_at, ren_at = (SHOKZ, SHOKZ) if kind == "restart" else (WEBCAM, HPUSB)
+                world.sessions += [Sess(E_CAPTURE, mic_at, pid, True, 0.0), Sess(E_RENDER, ren_at, pid, True, "speech")]
+            else:
+                ren_at = HPUSB
+                mic_at = WEBCAM if kind == "both" else SHOKZ
+                for s in world.sessions:
+                    if s.pid == TEAMS and s.active and (s.flow == E_RENDER or kind == "both"):
+                        s.active = False
+                world.sessions.append(Sess(E_RENDER, HPUSB, TEAMS, True, "speech"))
+                if kind == "both":
+                    world.sessions.append(Sess(E_CAPTURE, WEBCAM, TEAMS, True, 0.0))
+        r = rng.random()
+        remote, user = r < 0.45, 0.45 <= r < 0.9
+        world.remote_talking = remote
+        for track, loud in (("mic", user), ("remote", remote)):
+            dev = ctl.devices[track]
+            where = mic_at if track == "mic" else ren_at
+            hears = dev.name == where or (track == "mic" and dev.name in (SHOKZ, WEBCAM))
+            if loud and hears:
+                ctl.last_loud[track] = now
+                if track == "mic":
+                    ctl.mic_loud.append(now)
+        ctl.mic_loud = [x for x in ctl.mic_loud if now - x < 40]
+        runner.step()
+        if sec >= at and kind != "restart":
+            g = runner._guard
+            if res.first_switch_after_move is None and any(n == ren_at and tr == "remote" and t >= at
+                                                           for t, tr, n, _b in ctl.switch_log):
+                res.first_switch_after_move = now - at
+            if res.first_alert_after_move is None and g is not None and "remote" in g.alerts:
+                res.first_alert_after_move = now - at
+    guard = runner._guard
+    assert guard is not None
+    res.switches = list(ctl.switch_log)
+    res.false_switches = sum(1 for t, _tr, _n, _b in ctl.switch_log if kind == "restart" or t < at)
+    res.alerts = [(e["t"], e["track"], e.get("detail", "")) for e in guard.events if e["action"] == "alert"]
+    guard.finish(duration_s)
+    res.missing = {k: list(v) for k, v in guard.missing.items() if v}
+    res.probes, res.light_probes = runner.probes, runner.light_probes
+    return res
+
+
+def moved_report(n: int) -> list[str]:
+    out = []
+    for kind in ("render", "both", "restart_move", "helper", "restart"):
+        for follow in (True, False):
+            lat_sw, lat_al, false_sw, false_al, probes = [], [], 0, 0, []
+            for seed in range(n):
+                r = moved(seed, kind, follow)
+                probes.append(r.probes)
+                if r.first_switch_after_move is not None:
+                    lat_sw.append(r.first_switch_after_move)
+                if r.first_alert_after_move is not None:
+                    lat_al.append(r.first_alert_after_move)
+                false_sw += r.false_switches
+                if kind == "restart":
+                    false_al += len(r.alerts)
+
+            def rng_(v: list[float]) -> str:
+                return f"{min(v):.0f}-{max(v):.0f} s (n={len(v)})" if v else "never"
+            extra = f", false switches {false_sw}, warnings {false_al}" if kind == "restart" else ""
+            out.append(f"moved/{kind}, follow {'on' if follow else 'off'}: switch {rng_(lat_sw)}, "
+                       f"warning {rng_(lat_al)}{extra}, full reads/40 min {min(probes)}-{max(probes)}")
+    return out
+
+
 def main(argv: list[str]) -> int:
     n = int(argv[1]) if len(argv) > 1 else 300
     tot_sw = tot_al = tot_re = 0
@@ -459,6 +573,8 @@ def main(argv: list[str]) -> int:
         def rng_(v: list[float]) -> str:
             return f"{min(v):.0f}-{max(v):.0f} s (n={len(v)})" if v else "never"
         print(f"{label}: switch after move {rng_(lat_sw)}, warning after move {rng_(lat_al)}")
+    for line in moved_report(min(n, 100)):
+        print(line)
     return 0
 
 

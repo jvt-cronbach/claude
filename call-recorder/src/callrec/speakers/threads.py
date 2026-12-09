@@ -12,12 +12,18 @@ from __future__ import annotations
 
 import os
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 MAX_THREADS = 8
 _recording = threading.Event()
 _call = threading.Event()
+# since when only the call signal (no recording) keeps the PC "busy" (review of 0.4.4: a Teams that holds the
+# microphone without a call must not pause the processing for good - see callrec.throttle.CALL_PAUSE_MAX_S)
+_clock: Callable[[], float] = time.monotonic
+_call_only_since: float | None = None
 
 
 def set_recording_active(active: bool) -> None:
@@ -45,9 +51,21 @@ def set_call_active(active: bool) -> None:
 
 
 def _changed() -> None:
+    global _call_only_since
+    if _call.is_set() and not _recording.is_set():
+        if _call_only_since is None:
+            _call_only_since = _clock()
+    else:
+        _call_only_since = None
     from callrec.throttle import busy_changed
 
     busy_changed(pc_busy())
+
+
+def call_only_for() -> float:
+    """Seconds the call signal alone (no recording) has kept the PC busy (0 = not the case)."""
+    since = _call_only_since
+    return 0.0 if since is None or not _call.is_set() or _recording.is_set() else max(0.0, _clock() - since)
 
 
 def call_active() -> bool:

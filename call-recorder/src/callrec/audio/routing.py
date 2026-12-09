@@ -348,6 +348,11 @@ class RouteGuard:
     def pending(self, track: str) -> bool:
         return track in self._pending
 
+    def confirming(self) -> bool:
+        """A move of the call app or a silence warning is being confirmed (seen in fewer than the needed
+        reads in a row): the next reads should follow quickly (0.4.4 adaptive interval)."""
+        return bool(self._seen) or bool(self._evidence)
+
     # -- one round --------------------------------------------------------------------------------
     def update(self, obs: Observation) -> list[Switch]:
         out: list[Switch] = []

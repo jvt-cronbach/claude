@@ -22,6 +22,11 @@ Modes (``processing.during_call``):
 
 "Trotzdem jetzt verarbeiten" (:func:`set_override`) lifts the pause for the current call only: the
 override ends as soon as no call or recording runs any more.
+
+A pause that only the call detection holds (Teams has an active microphone session, no recording) lasts at
+most :data:`CALL_PAUSE_MAX_S`; after that the processing continues in the gentle mode. A Teams that keeps the
+microphone open without a call (a meeting window left open, a Teams bug) would otherwise hold back every
+recording for good - nothing in the queue would ever be processed.
 """
 
 from __future__ import annotations
@@ -40,6 +45,7 @@ log = logging.getLogger(__name__)
 MODES = ("auto", "pause", "gentle", "reduce")
 GENTLE_THREADS = 2
 POWER_CACHE_S = 60.0
+CALL_PAUSE_MAX_S = 2 * 3600.0  # see the module doc: a pause held by the call signal alone ends after this
 
 FULL, PAUSE, GENTLE, REDUCE = "full", "pause", "gentle", "reduce"
 PAUSED_TEXT = "Verarbeitung pausiert, solange ein Call läuft"
@@ -115,19 +121,32 @@ def busy_reason() -> str:
     return reason()
 
 
+LONG_CALL_REASON = "Teams belegt das Mikrofon seit über 2 Stunden"
+
+
 def current(mode: str, power: Any = None) -> Throttle:
     """What the processing may do right now under ``mode``."""
+    from callrec.speakers.threads import call_only_for
+
     resolved, rule = resolve(mode, power)
     reason = busy_reason()
     if not reason:
         return Throttle(FULL, "", mode, resolved, rule)
     if _override.is_set():
         return Throttle(FULL, reason, mode, resolved, rule, override=True)
+    if resolved == PAUSE and call_only_for() >= CALL_PAUSE_MAX_S:
+        return Throttle(GENTLE, LONG_CALL_REASON, mode, resolved, rule)
     return Throttle(resolved, reason, mode, resolved, rule)
 
 
 def set_override(on: bool = True) -> None:
-    """ "Trotzdem jetzt verarbeiten": full speed for the current call (ends with it)."""
+    """ "Trotzdem jetzt verarbeiten": full speed for the current call (ends with it). Only while a call or a
+    recording runs - set in between (a stale button, the tray menu), it would otherwise hold for the whole
+    NEXT call, at full load."""
+    if on and not busy_reason():
+        log.info("Trotzdem jetzt verarbeiten: es läuft kein Call - nichts zu tun")
+        _notify()
+        return
     if on:
         _override.set()
         log.info("Verarbeitung: trotz laufendem Call von Hand fortgesetzt")
@@ -169,15 +188,35 @@ BELOW_NORMAL_PRIORITY_CLASS = 0x4000
 
 def power_throttling_struct(on: bool) -> tuple[int, int, int]:
     """PROCESS_POWER_THROTTLING_STATE (Version, ControlMask, StateMask): ``on`` = EcoQoS (Windows 11
-    "Effizienzmodus": lower clock, efficient cores); off = the system decides again (mask cleared)."""
+    "Effizienzmodus": lower clock, efficient cores); off = explicitly NOT throttled (HighQoS: control bit
+    set, state bit cleared) - a worker must compute at full speed again after the call."""
     return (PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
             PROCESS_POWER_THROTTLING_EXECUTION_SPEED if on else 0)
 
 
+def _descendants(pid: int) -> list[int]:
+    """Child processes of ``pid`` (all levels). On Windows the worker command's ``python.exe`` of a venv is
+    the venv launcher, which starts the real interpreter as its CHILD: priority and efficiency mode set on
+    the launcher alone never reach the process that computes (a priority class is not inherited later)."""
+    try:
+        import psutil
+
+        return [int(c.pid) for c in psutil.Process(pid).children(recursive=True)]
+    except Exception:  # noqa: BLE001 - gone meanwhile / no rights
+        return []
+
+
 def set_efficiency(pid: int, on: bool) -> bool:
-    """Idle priority + EcoQoS for a worker (``on``), else below-normal priority without the throttling
-    request. Windows only (``SetPriorityClass`` / ``SetProcessInformation(ProcessPowerThrottling)``,
-    Windows 10 1709+; EcoQoS takes effect from Windows 11). Elsewhere: nice 19 / 5."""
+    """Idle priority + EcoQoS for a worker and its child processes (``on``), else below-normal priority
+    and EcoQoS explicitly off. Windows only (``SetPriorityClass`` / ``SetProcessInformation(
+    ProcessPowerThrottling)``, Windows 10 1709+; EcoQoS takes effect from Windows 11). Elsewhere: nice 19 / 5."""
+    ok = _set_one(pid, on)
+    for child in _descendants(pid):
+        ok = _set_one(child, on) and ok
+    return ok
+
+
+def _set_one(pid: int, on: bool) -> bool:
     if sys.platform != "win32":
         try:
             import psutil
@@ -196,7 +235,9 @@ def set_efficiency(pid: int, on: bool) -> bool:
         k = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
         k.OpenProcess.restype = wintypes.HANDLE
         k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.SetPriorityClass.restype = wintypes.BOOL
         k.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k.SetProcessInformation.restype = wintypes.BOOL
         k.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
         k.CloseHandle.argtypes = [wintypes.HANDLE]
         h = k.OpenProcess(PROCESS_SET_INFORMATION, False, pid)

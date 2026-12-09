@@ -61,6 +61,10 @@ STEPS = ("finalize", "transcribe", "diarize", "identify", "render", "summarize")
 ALL_STEPS = frozenset(STEPS)
 # 0.4.3: on request only (never part of a full run): rebuild the remote side from the mic track
 EXTRA_STEPS = ("reconstruct",)
+# steps that wait while a call runs (processing.during_call): the CPU-heavy ones, and the summary when a LOCAL
+# model writes it (ollama / a local server). Writing the transcript and a summary by the Claude API cost next to
+# nothing - a summary asked for during a call must not wait for its end (review of 0.4.4)
+PAUSED_STEPS = ("transcribe", "diarize", "identify", "reconstruct")
 KNOWN_STEPS = ALL_STEPS | frozenset(EXTRA_STEPS)
 RECONSTRUCT_MIN_VOICE_S = 20.0  # a voice needs this much speech on the mic track to count as a second voice
 RECONSTRUCTED_FILE = "transcript.rekonstruiert.md"
@@ -222,6 +226,10 @@ class Pipeline:
         measured = parallel_decision()
         return measured if measured is not None else physical_cores() >= PARALLEL_MIN_CORES
 
+    def paused_steps(self) -> tuple[str, ...]:
+        local_summary = str(getattr(getattr(self.cfg, "summary", None), "provider", "ollama")) != "anthropic"
+        return PAUSED_STEPS + (("summarize",) if local_summary else ())
+
     def _wait_while_busy(self, progress: ProgressFn, step: str) -> None:
         """While a call/recording runs and :mod:`callrec.throttle` says pause (``processing.during_call``
         "pause", or "auto" on a notebook): wait before a stage - no worker is started meanwhile."""
@@ -303,7 +311,7 @@ class Pipeline:
                     continue
                 if should_cancel is not None and should_cancel():
                     raise ProcessingCancelled()
-                if step != "finalize":
+                if step in self.paused_steps():
                     self._wait_while_busy(progress, step)
                 if step == "transcribe" and "diarize" in wanted and self.parallel_diarization():
                     self._start_parallel_diarization(rec)
