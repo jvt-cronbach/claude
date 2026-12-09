@@ -161,6 +161,7 @@ class Bridge:
                                    "stop_label": view.stop_label} if view is not None else None)},
             "route": (self._route_view() if c.is_recording else None) or {},
             "queue": queue_dto(core.queue.snapshot()),
+            "throttle": self._throttle(),
             "status": core.ui.status_text,
             "setup": core.setup_summary,
             "me": core.me_name(),
@@ -439,6 +440,37 @@ class Bridge:
         if not wanted:
             return {"ok": True, "done": 0, "errors": []}
         return self.delete(wanted, rt.delete_mode == "permanent", rt.scope)
+
+    def _throttle(self) -> dict[str, Any]:
+        from callrec import throttle
+
+        try:
+            return throttle.current(_core(self).cfg.processing.during_call).to_dict()
+        except Exception:  # noqa: BLE001 - a status line, never an error
+            return {}
+
+    @safe
+    def process_anyway(self) -> dict[str, Any]:
+        """ "Trotzdem jetzt verarbeiten": no pause for the current call (ends with it)."""
+        from callrec import throttle
+
+        throttle.set_override(True)
+        return {"ok": True, "text": "Verarbeitung läuft weiter – nur für diesen Call."}
+
+    @safe
+    def page_visible(self, visible: Any = True) -> dict[str, Any]:
+        """The page reports document.hidden: no live updates are pushed while it is hidden or minimised."""
+        _core(self).page_hidden = not bool(visible)
+        return {"ok": True}
+
+    @safe
+    def perf_report(self, seconds: Any = 20) -> dict[str, Any]:
+        """Diagnostics card "Last messen": samples CPU per CallRecorder process (see callrec.perf)."""
+        from callrec import perf
+
+        secs = max(5.0, min(120.0, float(seconds or 20)))
+        rep = perf.measure(secs, core=_core(self))
+        return {"ok": True, "text": perf.format_report(rep), "verdict": rep.get("verdict", "")}
 
     @safe
     def cancel_processing(self, job_id: Any = None) -> dict[str, Any]:

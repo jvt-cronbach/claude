@@ -84,6 +84,9 @@ class CoreAudio:
         self._enum: Any = AudioUtilities.GetDeviceEnumerator()
         self._devices: dict[str, Any] = {}
         self._managers: dict[str, Any] = {}
+        # friendly names do not change while an endpoint exists: read once per endpoint (0.4.4; up to
+        # 0.4.3 every probe opened the property store of every endpoint)
+        self._names: dict[str, str] = {}
         self.skipped: dict[int, int] = {}  # flow -> devices the last list_endpoints() could not read
 
     # -- endpoints -----------------------------------------------------------
@@ -111,8 +114,11 @@ class CoreAudio:
         return int(self._device(endpoint_id).GetState())
 
     def friendly_name(self, endpoint_id: str) -> str:
-        API_COUNTER.add("FriendlyName", endpoint_id)
-        return self._name_of(self._device(endpoint_id))
+        name = self._names.get(endpoint_id)
+        if name is None:
+            API_COUNTER.add("FriendlyName", endpoint_id)
+            name = self._names[endpoint_id] = self._name_of(self._device(endpoint_id))
+        return name
 
     @staticmethod
     def _name_of(dev: Any) -> str:
@@ -135,10 +141,27 @@ class CoreAudio:
                 dev = coll.Item(i)
                 eid = str(dev.GetId())
                 self._devices[eid] = dev
-                out.append(EndpointInfo(eid, self._name_of(dev), int(dev.GetState()), flow))
+                name = self._names.get(eid)
+                if name is None:
+                    API_COUNTER.add("FriendlyName", eid)
+                    name = self._names[eid] = self._name_of(dev)
+                out.append(EndpointInfo(eid, name, int(dev.GetState()), flow))
             except Exception as exc:  # a device vanishing while listed
                 log.debug("Endpunkt %s nicht lesbar: %s", i, exc)
                 self.skipped[flow] += 1
+        return out
+
+    def endpoint_ids(self, flow: int, state_mask: int = DEVICE_STATE_ACTIVE) -> list[str]:
+        """Only the ids (no property store): the light probe during a recording."""
+        API_COUNTER.add("EnumAudioEndpoints")
+        coll = self._enum.EnumAudioEndpoints(flow, state_mask)
+        out = []
+        for i in range(int(coll.GetCount())):
+            with contextlib.suppress(Exception):
+                dev = coll.Item(i)
+                eid = str(dev.GetId())
+                self._devices[eid] = dev
+                out.append(eid)
         return out
 
     # -- sessions ------------------------------------------------------------
@@ -180,10 +203,12 @@ class CoreAudio:
     def forget(self, endpoint_id: str) -> None:
         self._devices.pop(endpoint_id, None)
         self._managers.pop(endpoint_id, None)
+        self._names.pop(endpoint_id, None)
 
     def release(self) -> None:
         self._managers.clear()
         self._devices.clear()
+        self._names.clear()
         self._enum = None
 
 
@@ -191,6 +216,108 @@ class CoreAudio:
 def _norm(name: str) -> str:
     n = name.strip().lower()
     return n[:-4] if n.endswith(".exe") else n
+
+
+def process_rows() -> list[tuple[int, int, str]]:
+    """(pid, ppid, exe name) of every process. Windows: ONE ``CreateToolhelp32Snapshot`` (pid, parent and
+    exe name of all processes in one system call, ~1 ms). psutil's ``process_iter(["ppid", "name"])``
+    instead opens every process and checks its creation time on each listing (measured 15 ms CPU per
+    listing for 500 processes on Linux; more on Windows) - it is only the fallback."""
+    if sys.platform == "win32":
+        try:
+            return [(pid, ppid, name) for pid, ppid, name, _threads in toolhelp_snapshot()]
+        except Exception:  # noqa: BLE001
+            log.debug("Prozessliste über Toolhelp nicht lesbar", exc_info=True)
+    import psutil
+
+    rows = []
+    for p in psutil.process_iter(["pid", "ppid", "name"]):
+        info = p.info
+        rows.append((int(info.get("pid") or 0), int(info.get("ppid") or 0), str(info.get("name") or "")))
+    return rows
+
+
+def toolhelp_snapshot() -> list[tuple[int, int, str, int]]:
+    """Windows: (pid, ppid, exe name, thread count) of every process from one Toolhelp snapshot."""
+    import ctypes
+    from ctypes import wintypes
+
+    class ProcessEntry32W(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", wintypes.LONG), ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", wintypes.WCHAR * 260)]
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry32W)]
+    k.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry32W)]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    snap = k.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        raise OSError("CreateToolhelp32Snapshot fehlgeschlagen")
+    out: list[tuple[int, int, str, int]] = []
+    try:
+        e = ProcessEntry32W()
+        e.dwSize = ctypes.sizeof(ProcessEntry32W)
+        ok = k.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            out.append((int(e.th32ProcessID), int(e.th32ParentProcessID), str(e.szExeFile), int(e.cntThreads)))
+            ok = k.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k.CloseHandle(snap)
+    return out
+
+
+class FamilyCache:
+    """The call app's process family for the probes DURING a recording (route guard and auto-stop).
+
+    Up to 0.4.3 both probes listed every process on every probe (every 2 s and every 3 s). The family
+    changes rarely: it is listed again when it is older than ``max_age_s``, when the names change, or
+    when a session belongs to a PID the last listing did not know (a new Teams process) - at most every
+    ``unknown_refresh_s``. ``listings`` counts the process listings (budget tests, ``callrec perf``)."""
+
+    def __init__(self, rows: Any = None, clock: Any = None, max_age_s: float = 60.0,
+                 unknown_refresh_s: float = 10.0) -> None:
+        import time
+
+        self.rows = rows or process_rows
+        self.clock = clock or time.monotonic
+        self.max_age_s = max_age_s
+        self.unknown_refresh_s = unknown_refresh_s
+        self.listings = 0
+        self._lock = threading.Lock()
+        self._names: tuple[str, ...] = ()
+        self._family: dict[int, str] = {}
+        self._known: set[int] = set()
+        self._at = float("-inf")
+
+    def _refresh(self, names: tuple[str, ...]) -> None:
+        rows = list(self.rows())
+        self.listings += 1
+        API_COUNTER.add("ProcessList")
+        self._family = call_app_family(names, rows)
+        self._known = {r[0] for r in rows}
+        self._names = names
+        self._at = self.clock()
+
+    def get(self, names: Iterable[str], session_pids: Iterable[int] = ()) -> dict[int, str]:
+        key = tuple(sorted(_norm(n) for n in names if n.strip()))
+        with self._lock:
+            now = self.clock()
+            if key != self._names or now - self._at >= self.max_age_s or any(p not in self._known for p in session_pids) and now - self._at >= self.unknown_refresh_s:
+                self._refresh(key)
+            return dict(self._family)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._at = float("-inf")
+            self._names = ()
+
+
+FAMILY = FamilyCache()
 
 
 def call_app_family(names: Iterable[str], procs: Iterable[tuple[int, int, str]] | None = None,
@@ -201,15 +328,7 @@ def call_app_family(names: Iterable[str], procs: Iterable[tuple[int, int, str]] 
     want = {_norm(n) for n in names if n.strip()}
     if not want:
         return {}
-    if procs is None:
-        import psutil
-
-        rows = []
-        for p in psutil.process_iter(["pid", "ppid", "name"]):
-            info = p.info
-            rows.append((int(info.get("pid") or 0), int(info.get("ppid") or 0), str(info.get("name") or "")))
-    else:
-        rows = list(procs)
+    rows = process_rows() if procs is None else list(procs)
     children: dict[int, list[tuple[int, str]]] = {}
     roots: dict[int, str] = {}
     for pid, ppid, name in rows:
@@ -234,16 +353,24 @@ def call_app_family(names: Iterable[str], procs: Iterable[tuple[int, int, str]] 
 # -- the whole picture: where does the call app capture and render? (recording start, during a recording,
 #    "audio-status --live") ---------------------------------------------------------------------------
 def read_topology(api: Any, process_names: Iterable[str], family: dict[int, str] | None = None,
-                  peaks: bool = True) -> Any:
+                  peaks: bool = True, family_cache: FamilyCache | None = None) -> Any:
     """:class:`callrec.audio.routing.Topology` from ``api`` (a :class:`CoreAudio` or a fake): the active
     capture and render endpoints, both communications defaults and every session of the call app's
     process family (with state and peak meter). Errors of single devices make it incomplete, never fail.
-    Only during a recording, at its start and on explicit diagnostics - never in idle."""
+    Only during a recording, at its start and on explicit diagnostics - never in idle.
+    ``family_cache`` (during a recording): the family from :class:`FamilyCache` instead of a listing."""
     from callrec.audio.routing import CallSession, Endpoint, Topology
 
     API_COUNTER.add("Topology")
-    fam = family if family is not None else call_app_family(process_names)
+    names = list(process_names)
+    if family is not None:
+        fam = family
+    elif family_cache is not None:
+        fam = family_cache.get(names)
+    else:
+        fam = call_app_family(names)
     topo = Topology(app_running=bool(fam))
+    raw: list[tuple[int, Any, Any]] = []
     for flow in (E_CAPTURE, E_RENDER):
         try:
             topo.endpoints[flow] = [Endpoint(e.id, e.name, flow) for e in api.list_endpoints(flow)]
@@ -271,11 +398,31 @@ def read_topology(api: Any, process_names: Iterable[str], family: dict[int, str]
                 with contextlib.suppress(Exception):
                     api.forget(ep.id)
                 continue
-            for si in infos:
-                if si.pid in fam and si.state in (0, SESSION_ACTIVE):
-                    topo.sessions.append(CallSession(flow, ep.id, ep.name, fam[si.pid], si.pid,
-                                                     si.state == SESSION_ACTIVE, si.peak))
+            raw.extend((flow, ep, si) for si in infos)
+    if family is None and family_cache is not None and raw:
+        fam = family_cache.get(names, [si.pid for _f, _e, si in raw])  # a new Teams process: listed again
+    for flow, ep, si in raw:
+        if si.pid in fam and si.state in (0, SESSION_ACTIVE):
+            topo.sessions.append(CallSession(flow, ep.id, ep.name, fam[si.pid], si.pid,
+                                             si.state == SESSION_ACTIVE, si.peak))
     return topo
+
+
+def light_signature(api: Any) -> tuple[Any, ...]:
+    """Endpoint ids per flow and both communications defaults (no names, no sessions)."""
+    API_COUNTER.add("LightProbe")
+    eps = []
+    for flow in (E_CAPTURE, E_RENDER):
+        eps.append((flow, tuple(sorted(api.endpoint_ids(flow)))))
+    defaults = tuple((flow, api.default_id(flow, E_COMMUNICATIONS) or "") for flow in (E_CAPTURE, E_RENDER))
+    return tuple(eps), defaults
+
+
+def light_signature_of(topo: Any) -> tuple[Any, ...]:
+    """The same signature from a full topology (to compare with the next light read)."""
+    eps = tuple((flow, tuple(sorted(e.id for e in topo.endpoints.get(flow, [])))) for flow in (E_CAPTURE, E_RENDER))
+    defaults = tuple((flow, topo.defaults.get(flow, "")) for flow in (E_CAPTURE, E_RENDER))
+    return eps, defaults
 
 
 def topology_now(process_names: Iterable[str], timeout: float = 6.0) -> Any:

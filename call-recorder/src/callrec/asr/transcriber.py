@@ -433,7 +433,10 @@ class WhisperSubprocessTranscriber:
                 if t_now.paused:
                     report(t_now)
                 started = time.monotonic()
-                rc = self._run(cmd, progress, log_path, output, control=ctl.run)
+                def control(proc: Any, ctl: Any = ctl) -> None:
+                    ctl.run(proc, CONTROL_POLL_S)
+
+                rc = self._run(cmd, progress, log_path, output, control=control)
                 if _CANCEL.is_set():
                     raise TranscriptionCancelled("Transkription abgebrochen.")
                 if ctl.unloaded:  # ended during a long pause: continue after the call from the checkpoint
@@ -441,7 +444,8 @@ class WhisperSubprocessTranscriber:
                     def freed(t: Any, output: WorkerOutput = output) -> None:
                         output._report(-1.0, f"{th.PAUSED_TEXT} ({t.reason}) – Arbeitsspeicher freigegeben")
 
-                    th.wait_until_allowed(during_call, _CANCEL.is_set, freed, current_fn=throttle_fn)
+                    th.wait_until_allowed(during_call, _CANCEL.is_set, freed, poll_s=max(CONTROL_POLL_S, 0.05) * 2.5,
+                                          current_fn=throttle_fn)
                     if _CANCEL.is_set():
                         raise TranscriptionCancelled("Transkription abgebrochen.")
                     continue

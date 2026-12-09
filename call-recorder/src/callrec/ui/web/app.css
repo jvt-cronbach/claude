@@ -181,8 +181,9 @@ kbd { font: 600 11px/1 var(--font); padding: 3px 5px; border: 1px solid var(--bo
 .recbar .grow { flex: 1; min-width: 0; }
 .recbar.warn { background: var(--warn-subtle); color: var(--warn-text); border-bottom-color: var(--warn-mark); }
 .recbar.err { background: var(--err-subtle); border-bottom-color: var(--err); }
-.rec-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--rec); flex: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--rec) 25%, transparent); animation: pulse 1.8s ease-in-out infinite; }
-@keyframes pulse { 50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--rec) 0%, transparent); opacity: .75; } }
+/* 0.4.4: static. The pulsing box-shadow repainted the dot 60 times a second for the whole call - in the main
+   window and in the always-on-top indicator (which is never covered), on the GPU Teams needs for video. */
+.rec-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--rec); flex: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--rec) 25%, transparent); }
 
 /* =====================================================================
    4. COMPONENTS
@@ -333,12 +334,17 @@ details.adv[open] > summary .ico { transform: rotate(90deg); }
 .bar { height: 6px; border-radius: var(--r-pill); background: var(--surface-pressed); overflow: hidden; }
 .bar > i { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width var(--t-slow) var(--ease-out); }
 .bar.indet > i { width: 30%; animation: indet 1.6s ease-in-out infinite; }
+/* paused during a call: a still bar, nothing moves */
+.bar.paused > i { width: 100%; animation: none; background: var(--border-strong); opacity: .5; }
+/* a hidden or minimised window draws nothing (WebView2 does not always stop CSS animations itself) */
+html.doc-hidden *, html.doc-hidden *::before, html.doc-hidden *::after { animation-play-state: paused !important; }
 @keyframes indet { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
 
 /* level meter */
 .meter { display: grid; grid-template-columns: 150px 1fr 52px; gap: var(--s-3); align-items: center; }
 .meter .lv { position: relative; height: 10px; border-radius: var(--r-pill); background: var(--surface-pressed); overflow: hidden; }
-.meter .lv i { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: var(--ok); transition: width 90ms linear; }
+/* level meter: scaled, not resized (no layout per update), no transition (an update is a single frame) */
+.meter .lv i { position: absolute; inset: 0; border-radius: inherit; background: var(--ok); transform-origin: left center; transform: scaleX(0); }
 .meter .who { display: flex; align-items: center; gap: var(--s-2); color: var(--text-2); }
 
 /* pipeline (horizontal decision view + vertical progress view) */

@@ -275,7 +275,7 @@ async function overflow(p) {
     check(await p.isChecked("input[data-field='transcription.profile'][value=ausgewogen]"), "Ausgewogen ist Standard");
     const txt = await p.textContent(".set-col");
     check(txt.includes("Geschwindigkeit") && txt.includes("Akkubetrieb") && txt.includes("2 parallelen Spuren"), "Tempo-Karte mit Hinweis");
-    check(txt.includes("Langsamer weiterrechnen"), "Verhalten während eines Anrufs wählbar");
+    check(txt.includes("auf Notebooks anhalten") && txt.includes("Sparmodus"), "Verhalten während eines Anrufs wählbar");
     await p.check("input[data-field='transcription.profile'][value=genau]");
     await p.click("[data-act=bench]");
     await p.waitForSelector(".modal [data-act=ask-ok]");
@@ -442,9 +442,15 @@ async function overflow(p) {
     await p.waitForTimeout(2300);
     check(await p.evaluate(() => window.__polls) === 0, "versteckt: keine Abfrage");
     await p.evaluate(() => window.cr.emit("visible", { on: true }));
-    await p.waitForTimeout(2300);
+    // 0.4.4: Python pushes the state once a second - the page polls only as a fallback (every 5 s, and only
+    // when no push came for 4 s)
+    await p.evaluate(() => { window.__pushT = setInterval(() => window.cr.emit("state", { recording: { on: true, title: "Jour fixe", elapsed: 6 }, autostop: {} }), 1000); });
+    await p.waitForTimeout(5600);
+    check(await p.evaluate(() => window.__polls) === 0, "sichtbar mit Ereignissen: keine eigene Abfrage");
+    await p.evaluate(() => clearInterval(window.__pushT));
+    await p.waitForTimeout(10600);
     const n = await p.evaluate(() => window.__polls);
-    check(n >= 2, `sichtbar: Abfrage jede Sekunde (${n})`);
+    check(n >= 1 && n <= 3, `sichtbar ohne Ereignisse: Ersatzabfrage alle 5 s (${n})`);
     await p.evaluate(() => window.cr.emit("visible", { on: false }));
     await p.waitForTimeout(200);
     const m = await p.evaluate(() => window.__polls);
@@ -452,6 +458,21 @@ async function overflow(p) {
     check(await p.evaluate(() => window.__polls) === m && !(await p.evaluate(() => window.cr.polling())), "wieder versteckt: Abfrage gestoppt");
     check(p.__errors.length === 0, `Konsole: ${p.__errors.join("; ")}`);
     await ctx.close();
+  });
+
+  await scenario("processing_paused_during_call", async check => {
+    const p = await page(browser);
+    await p.evaluate(() => { const st = window.__state(); st.queue = { current: { id: 3, rec: "2026-11-13_1400_Jour-fixe", title: "Jour fixe", step: "transcribe", step_label: "Transkription", fraction: -1, message: "Verarbeitung pausiert, solange ein Call läuft (Aufnahme läuft)", line: "", steps: ["finalize", "transcribe", "render"], cancel_requested: false }, pending: [] };
+      st.throttle = { action: "pause", override: false, reason: "Aufnahme läuft", mode: "auto", resolved: "pause", text: "Verarbeitung pausiert, solange ein Call läuft" };
+      window.cr.emit("state", JSON.parse(JSON.stringify(st))); });
+    await p.waitForSelector("[data-testid=paused]");
+    check((await p.textContent("[data-testid=paused]")).includes("Verarbeitung pausiert, solange ein Call läuft"), "Hinweis: pausiert");
+    check(await p.$(".bar.paused") !== null && await p.$(".bar.indet") === null, "stiller Balken statt Animation");
+    await p.click("[data-act=process-anyway]");
+    await p.waitForSelector("[data-testid=override]");
+    check((await calls(p)).some(c => c[0] === "process_anyway"), "Trotzdem jetzt verarbeiten ruft Python");
+    check(p.__errors.length === 0, `Konsole: ${p.__errors.join("; ")}`);
+    await p.context().close();
   });
 
   await scenario("audio_diagnostics_card", async check => {
@@ -464,6 +485,11 @@ async function overflow(p) {
     const o = await overflow(p);
     check(o.length === 0, `Überlauf: ${o.join(" | ")}`);
     check((await calls(p)).some(c => c[0] === "audio_diagnostics" && c[1] === true), "Live-Liste nur auf Klick");
+    await p.click("[data-act=perf]");
+    await p.waitForFunction(() => { const v = document.querySelector("[data-testid=perf-verdict]"); return v && v.textContent.includes("ms-teams.exe"); });
+    check((await calls(p)).some(c => c[0] === "perf_report"), "Last messen ruft Python");
+    const o2 = await overflow(p);
+    check(o2.length === 0, `Überlauf nach Lastmessung: ${o2.join(" | ")}`);
     await shot(p, "setup-diagnostics_z150");
     check(p.__errors.length === 0, `Konsole: ${p.__errors.join("; ")}`);
     await p.context().close();

@@ -49,6 +49,7 @@ const avatar = (name, cls = "", me = false) => h`<span class="avatar ${cls}" dat
 // dynamic values without inline styles (CSP): data-w = width in %, data-c = speaker colour, data-p = ring percent
 function applyDyn(root = document) {
   $$("[data-w]", root).forEach(el => { el.style.width = `${Math.max(0, Math.min(100, Number(el.dataset.w) || 0))}%`; });
+  $$("[data-sx]", root).forEach(el => { el.style.transform = `scaleX(${Math.max(0, Math.min(1, Number(el.dataset.sx) || 0))})`; });
   $$("[data-c]", root).forEach(el => { const c = el.dataset.c; el.style.setProperty("--c", c === "me" ? "var(--sp-me)" : `var(--sp-${Number(c) || 6})`); });
   $$("[data-p]", root).forEach(el => { el.style.setProperty("--p", String(Number(el.dataset.p) || 0)); });
   $$("[data-off]", root).forEach(el => { el.style.strokeDashoffset = String(Number(el.dataset.off) || 0); });
@@ -289,7 +290,7 @@ function filterOptions(list, q) {
 }
 function meterRow(icon, label, key, lv) {
   const pct = Math.round(Math.max(0, Math.min(1, lv || 0)) * 100);
-  return h`<div class="meter"><span class="who">${I(icon, "ico-sm")}${label}</span><span class="lv" role="meter" aria-label="Pegel ${label}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i data-live="lv-${key}" data-w="${pct}"></i></span><span class="caption faint num levels-db" data-live="db-${key}">${pct ? `${pct} %` : "–"}</span></div>`;
+  return h`<div class="meter"><span class="who">${I(icon, "ico-sm")}${label}</span><span class="lv" role="meter" aria-label="Pegel ${label}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i data-live="lv-${key}" data-sx="${pct / 100}"></i></span><span class="caption faint num levels-db" data-live="db-${key}">${pct ? `${pct} %` : "–"}</span></div>`;
 }
 function heroRecording() {
   const r = S.state.recording, a = S.state.autostop || {}, v = a.view;
@@ -340,11 +341,14 @@ function workCard() {
   const steps = cur ? cur.steps.filter(s => STEP_NAMES[s]) : [];
   const order = ["finalize", "transcribe", "diarize", "identify", "render", "summarize"];
   const curIdx = cur ? order.indexOf(cur.step) : -1;
+  const th = S.state.throttle || {}, paused = !!cur && th.action === "pause";
   return h`<section class="card" aria-labelledby="h-work"><div class="card-head"><h2 id="h-work">In Arbeit</h2><span class="grow"></span>${(q.pending || []).length ? h`<span class="caption muted">${q.pending.length} weitere warten</span>` : ""}</div>
     ${cur ? h`<div class="card-body work"><div class="work-item">
       <div class="wt"><button class="btn btn-link title-link" data-act="open" ${data({ id: cur.rec })}>${cur.title}</button><span class="muted">· ${cur.step_label}${cur.message ? ` – ${cur.message}` : ""}</span><span class="spacer"></span>${pct >= 0 ? h`<span class="num strong">${pct} %</span>` : ""}</div>
-      <div class="bar ${pct < 0 ? "indet" : ""}" role="progressbar" aria-label="Fortschritt ${cur.step_label}" ${pct >= 0 ? raw(`aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"`) : ""}><i ${pct >= 0 ? data({ w: pct }) : ""}></i></div>
+      <div class="bar ${paused ? "paused" : pct < 0 ? "indet" : ""}" role="progressbar" aria-label="Fortschritt ${cur.step_label}" ${pct >= 0 ? raw(`aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"`) : ""}><i ${pct >= 0 ? data({ w: pct }) : ""}></i></div>
       <div class="mini-steps" aria-label="Stand">${order.filter(s => steps.includes(s)).map(s => { const i = order.indexOf(s); const st = i < curIdx ? "done" : i === curIdx ? "busy" : "none"; return h`<span class="ms ${st}">${I(st === "done" ? "check-circle" : st === "busy" ? "clock" : "doc")}${STEP_NAMES[s]}</span>`; })}</div>
+      ${paused ? h`<div class="banner banner-info" data-testid="paused">${I("clock", "ico-sm")}<div class="bd"><b>${th.text}</b> – geht danach automatisch weiter. So bleibt der Rechner im Gespräch schnell und kühl.</div>${btn("Trotzdem jetzt verarbeiten", { cls: "btn-sm", act: "process-anyway" })}</div>`
+        : th.override && th.reason ? h`<p class="caption muted" data-testid="override">${th.text}</p>` : ""}
     </div></div>` : ""}
     <div class="card-foot">${cur ? btn(cur.cancel_requested ? "Abbruch angefordert" : "Abbrechen", { cls: "btn-sm", act: "cancel-job", attrs: raw(`data-job="${cur.id}" ${cur.cancel_requested ? "disabled" : ""}`) }) : ""}${(q.pending || []).length ? btn("Wartende entfernen …", { cls: "btn-sm btn-subtle", act: "cancel-pending" }) : ""}<span class="spacer"></span><span class="caption faint">Läuft lokal auf diesem Rechner</span></div></section>`;
 }
@@ -559,9 +563,11 @@ function diagCard() {
   const d = S.diag;
   return h`<section class="card mt-4 diag" aria-labelledby="diag-t"><div class="card-head"><h2 id="diag-t" class="grow">Audio-Diagnose</h2>
       ${btn(d ? "Aktualisieren" : "Anzeigen", { cls: "btn-sm", icon: "refresh", act: "diag", attrs: data({ live: "0" }) })}
-      ${btn("Geräte und Sitzungen auflisten", { cls: "btn-sm", act: "diag", attrs: data({ live: "1" }) })}</div>
+      ${btn("Geräte und Sitzungen auflisten", { cls: "btn-sm", act: "diag", attrs: data({ live: "1" }) })}
+      ${btn(S.perfBusy ? "Misst …" : "Last messen (20 s)", { cls: "btn-sm", act: "perf", attrs: raw(S.perfBusy ? "disabled" : "") })}</div>
     <div class="card-body"><p class="help">Was CallRecorder gerade an Audiogeräten hält und abfragt, welche Arbeitsprozesse laufen – und auf Wunsch eine nur lesende Liste aller Audiogeräte mit ihren Sitzungen (eigene Prozesse markiert).</p>
-    ${d ? h`<pre class="diag-out" tabindex="0" aria-label="Diagnose">${(d.lines || []).join("\n")}${d.listing ? "\n\n" + d.listing.join("\n") : ""}</pre>` : ""}</div></section>`;
+    ${d ? h`<pre class="diag-out" tabindex="0" aria-label="Diagnose">${(d.lines || []).join("\n")}${d.listing ? "\n\n" + d.listing.join("\n") : ""}</pre>` : ""}
+    ${S.perf ? h`<p class="strong" data-testid="perf-verdict">${S.perf.verdict || ""}</p><pre class="diag-out" tabindex="0" aria-label="Lastmessung">${S.perf.text || ""}</pre>` : ""}</div></section>`;
 }
 
 /* =====================================================================
@@ -1021,13 +1027,17 @@ function observeMore() {
 /* =====================================================================
    14. LIVE UPDATES (events from Python)
    ===================================================================== */
+const LIVE = { mic: -1, remote: -1, clock: "" };
 function liveUpdate() {
   const r = S.state.recording || {}, v = (S.state.autostop || {}).view;
-  $$("[data-live=clock]").forEach(el => { el.textContent = clock(r.elapsed); });
+  const c = clock(r.elapsed);
+  if (c !== LIVE.clock) { LIVE.clock = c; $$("[data-live=clock]").forEach(el => { el.textContent = c; }); }
   const lv = r.levels || {};
   for (const k of ["mic", "remote"]) {
     const pct = Math.round(Math.max(0, Math.min(1, lv[k] || 0)) * 100);
-    $$(`[data-live=lv-${k}]`).forEach(el => { el.style.width = `${pct}%`; el.parentElement.setAttribute("aria-valuenow", String(pct)); });
+    if (LIVE[k] === pct) continue;  // unchanged: no style write at all
+    LIVE[k] = pct;
+    $$(`[data-live=lv-${k}]`).forEach(el => { el.style.transform = `scaleX(${pct / 100})`; el.parentElement.setAttribute("aria-valuenow", String(pct)); });
     $$(`[data-live=db-${k}]`).forEach(el => { el.textContent = pct ? `${pct} %` : "–"; });
   }
   if (v) {
@@ -1037,13 +1047,14 @@ function liveUpdate() {
   }
 }
 function shape(st) {
-  const q = st.queue || {}, a = st.autostop || {}, ro = st.route || {};
-  return JSON.stringify([ro.line, ro.alert && [ro.alert.headline, ro.alert.can_switch], st.recording && st.recording.on, st.recording && st.recording.title, !!a.view, a.view && a.view.kind, a.message, a.status, q.current && [q.current.id, q.current.step, q.current.cancel_requested, q.current.fraction < 0], (q.pending || []).length, st.setup && st.setup.open]);
+  const q = st.queue || {}, a = st.autostop || {}, ro = st.route || {}, th = st.throttle || {};
+  return JSON.stringify([th.action, th.override, ro.line, ro.alert && [ro.alert.headline, ro.alert.can_switch], st.recording && st.recording.on, st.recording && st.recording.title, !!a.view, a.view && a.view.kind, a.message, a.status, q.current && [q.current.id, q.current.step, q.current.cancel_requested, q.current.fraction < 0], (q.pending || []).length, st.setup && st.setup.open]);
 }
 HANDLERS.state = st => {
+  if (document.hidden) { S.pendingState = st; return; }  // nothing is drawn while hidden; taken up when shown
   const before = shape(S.state);
   S.state = st;
-  if (shape(st) !== before) { renderTop(); renderRail(); renderRecbar(); if (S.route === "home" && !S.dialogs.some(d => d.kind === "start")) renderMain(); else if (S.route === "library" && S.detail && st.queue) { /* detail refresh comes with recording_changed */ } }
+  if (shape(st) !== before) { LIVE.mic = LIVE.remote = -1; LIVE.clock = ""; renderTop(); renderRail(); renderRecbar(); if (S.route === "home" && !S.dialogs.some(d => d.kind === "start")) renderMain(); else if (S.route === "library" && S.detail && st.queue) { /* detail refresh comes with recording_changed */ } }
   else {
     liveUpdate();
     const cur = (st.queue || {}).current;
@@ -1134,6 +1145,7 @@ A["more-text"] = () => { S.textLimit += 300; renderMain(); };
 A["rec-action"] = el => { S.menu = ""; act("recording_action", el.dataset.id, el.dataset.key); };
 A["open-root"] = () => act("open_folder");
 A["cancel-job"] = el => act("cancel_processing", el.dataset.job ? Number(el.dataset.job) : null);
+A["process-anyway"] = async () => { await act("process_anyway"); const st = await call("get_state"); if (st && !st.error) HANDLERS.state(st); };
 A["cancel-pending"] = async () => { if (await confirmLocal("Wartende Verarbeitungen entfernen?", "Diese Verarbeitungen werden nicht mehr ausgeführt. Die Aufnahmen bleiben erhalten.", "Entfernen")) act("cancel_pending"); };
 A.more = async el => {
   const d = S.detail; const key = el.dataset.key; S.menu = ""; renderMain();
@@ -1165,6 +1177,11 @@ A.diag = async el => {
   S.diag = { ...(S.diag || {}), lines: [live ? "Geräte und Sitzungen werden gelesen …" : "Wird geladen …"], listing: null }; renderMain();
   const r = await act("audio_diagnostics", live);
   S.diag = r && !r.error ? r : { lines: [(r && r.error) || "Diagnose nicht verfügbar."] }; renderMain();
+};
+A.perf = async () => {  // "Last messen": CPU per CallRecorder process for 20 s (also during a call: callrec perf)
+  S.perfBusy = true; S.perf = { verdict: "Misst 20 s lang die Last – einfach weiterarbeiten oder telefonieren …", text: "" }; renderMain();
+  const r = await act("perf_report", 20);
+  S.perfBusy = false; S.perf = r && !r.error ? r : { verdict: (r && r.error) || "Messung nicht möglich.", text: "" }; renderMain();
 };
 A.setpage = el => { S.setPage = el.dataset.page; renderMain(); $("#main").scrollTop = 0; loadSettings(); };
 A["pick-folder"] = async el => { const r = await act("pick_folder"); if (r && r.path) { S.patch[el.dataset.field] = r.path; renderMain(); } };
@@ -1484,6 +1501,15 @@ async function boot() {
     const st = await call("get_state"); if (st && !st.error) HANDLERS.state(st);
   }, 5000);
 }
+// hidden or minimised: Python stops pushing (page_visible), CSS animations stop (doc-hidden); shown again: one
+// fresh state, then the pushes resume
+function onVisibility() {
+  document.documentElement.classList.toggle("doc-hidden", document.hidden);
+  if (!booted) return;
+  call("page_visible", !document.hidden);
+  if (!document.hidden) { const st = S.pendingState; S.pendingState = null; if (st) HANDLERS.state(st); call("get_state").then(x => { if (x && !x.error) HANDLERS.state(x); }); }
+}
+document.addEventListener("visibilitychange", onVisibility);
 applyTheme();
 render();
 window.addEventListener("pywebviewready", () => { if (window.pywebview) window.pywebview.__ready = true; boot(); });

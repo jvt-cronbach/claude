@@ -59,6 +59,9 @@
       return R({ ok: true });
     },
     stop_recording: () => { stopRecording(); return R({ ok: true }); },
+    process_anyway: () => { state.throttle = { action: "full", override: true, reason: "Aufnahme läuft", mode: "auto", resolved: "pause", text: "Verarbeitung läuft trotz Call (von Hand)" }; return R({ ok: true, text: "Verarbeitung läuft weiter – nur für diesen Call." }); },
+    page_visible: () => R({ ok: true }),
+    perf_report: () => R({ ok: true, verdict: "CallRecorder verursacht wenig Last (3 % eines Kerns); Hauptlast außerhalb: ms-teams.exe (85 % eines Kerns).", text: "CPU-Last über 20 s …" }),
     route_switch: () => { state.route = { line: "Mikrofon: Kopfhörer (OpenRun Pro 2 by Shokz) · Gegenseite: Kopfhörer (OpenRun Pro 2 by Shokz) (Teams gibt hier aus)", alert: null, switches: 1 }; emit("state", JSON.parse(JSON.stringify(state))); return R({ ok: true }); },
     autostop: (what) => { if (what === "stop") stopRecording(); if (what === "keep") { state.autostop = { status: "", message: "", view: null }; emit("state", JSON.parse(JSON.stringify(state))); } return R({ ok: true }); },
     answer: (id, result) => {

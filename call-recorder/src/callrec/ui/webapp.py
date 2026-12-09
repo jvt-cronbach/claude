@@ -90,6 +90,7 @@ class WebCore:
         self.events = Events()
         self.lock = threading.Lock()
         self.page_ready = threading.Event()
+        self.page_hidden = False  # the main page reported document.hidden (minimised / hidden)
         self.event_cache: list[Any] = []
         self.pending_route = ""
         self.setup_summary: dict[str, Any] = {"ready": True, "text": "", "open": 0}
@@ -803,6 +804,7 @@ def _boot(core: WebCore, start_minimized: bool) -> None:
         "toggle": actions.toggle,
         "handoff_last": lambda: actions.handoff(None),
         "cancel_processing": lambda: actions.cancel_processing(None),
+        "process_anyway": _process_anyway,
         "settings": actions.settings,
         "quit": quit_app,
     }
@@ -856,22 +858,32 @@ def _boot(core: WebCore, start_minimized: bool) -> None:
     actions.schedule_profile_repair()  # once after the update to 0.4.1: rebuild/link the voice profiles
     schedule_daily_update_check(cfg, core.loop, actions)
 
+    pacer = LivePacer()
+    from callrec import perf
+
+    perf.register("Oberfläche", lambda: {"Zustand ans Hauptfenster": pacer.pushes["main"],
+                                         "Zustand an die Aufnahme-Anzeige": pacer.pushes["indicator"]})
+
     def tick() -> None:
-        """Health check and the live state for the page and the indicator."""
-        controller.tick()
-        state = None
-        if windows.main_visible or windows.indicator_shown:
+        """Health check and the live state for the page and the indicator (see :class:`LivePacer`)."""
+        now = time.monotonic()
+        recording = controller.is_recording
+        if pacer.health_due(now):
+            controller.tick()
+        main_live = windows.main_visible and not core.page_hidden and not _minimized(windows.main)
+        to_main, to_ind = pacer.due(now, recording, main_live, windows.indicator_shown)
+        if to_main or to_ind:
             from callrec.ui.bridge import Bridge
 
             state = Bridge(core).get_state()
-        if state is not None:
-            if windows.main_visible:
+            if to_main:
                 core.events.emit("state", state)
-            if windows.indicator_shown:
+            if to_ind:
                 core.events.emit("state", state, target="indicator")
                 view = (state.get("autostop") or {}).get("view") or ((state.get("route") or {}).get("alert"))
-                windows.set_indicator(True, countdown=view is not None)
-        core.loop.after(250 if controller.is_recording else 1000, tick)
+                if pacer.indicator_changed(True, view is not None):  # Win32 calls only on a change
+                    windows.set_indicator(True, countdown=view is not None)
+        core.loop.after(pacer.next_ms(recording, main_live), tick)
 
     core.loop.after(500, tick)
     threading.Thread(target=lambda: core.run_checks(), name="checks", daemon=True).start()
@@ -896,6 +908,70 @@ def _boot(core: WebCore, start_minimized: bool) -> None:
             core.loop.post(actions.quit)
 
     threading.Thread(target=watchdog, name="page-watchdog", daemon=True).start()
+
+
+class LivePacer:
+    """How often the live state goes to the page and the indicator (0.4.4).
+
+    Up to 0.4.3: every 250 ms while recording the whole state was built and pushed to the main window
+    (also when it was minimised) AND to the indicator, which in addition polled it every second and was
+    resized and re-pinned topmost (Win32) on every push. Now:
+
+    * main window visible and not minimised and the page not hidden: 4 Hz (level meters);
+    * indicator: 1 Hz (it shows a clock, no meters); resized/pinned only when its shape changes;
+    * nothing visible: no state at all (1 tick per second for the health check only)."""
+
+    MAIN_HZ = 4.0
+    INDICATOR_S = 1.0
+    HEALTH_S = 1.0
+
+    def __init__(self) -> None:
+        self._ind_at = float("-inf")
+        self._health_at = float("-inf")
+        self._ind_shape: tuple[bool, bool] | None = None
+        self.pushes = {"main": 0, "indicator": 0}
+
+    def health_due(self, now: float) -> bool:
+        if now - self._health_at >= self.HEALTH_S - 0.01:
+            self._health_at = now
+            return True
+        return False
+
+    def due(self, now: float, recording: bool, main_live: bool, indicator_shown: bool) -> tuple[bool, bool]:
+        to_ind = indicator_shown and now - self._ind_at >= self.INDICATOR_S - 0.01
+        if to_ind:
+            self._ind_at = now
+        if not indicator_shown:
+            self._ind_shape = None
+        to_main = main_live
+        self.pushes["main"] += int(to_main)
+        self.pushes["indicator"] += int(to_ind)
+        return to_main, to_ind
+
+    def indicator_changed(self, on: bool, countdown: bool) -> bool:
+        shape = (on, countdown)
+        if shape == self._ind_shape:
+            return False
+        self._ind_shape = shape
+        return True
+
+    def next_ms(self, recording: bool, main_live: bool) -> int:
+        return int(1000 / self.MAIN_HZ) if recording and main_live else 1000
+
+
+def _minimized(win: Any) -> bool:
+    """Windows: the main window is minimised (IsIconic) - nothing of it is seen."""
+    if sys.platform != "win32" or win is None:
+        return False
+    try:
+        import ctypes
+
+        native = getattr(win, "native", None)
+        if native is None:
+            return False
+        return bool(ctypes.windll.user32.IsIconic(int(native.Handle.ToInt64())))  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _stop_workers(core: WebCore) -> None:
@@ -923,3 +999,10 @@ def _shutdown(core: WebCore) -> None:
     if core.samples is not None:
         core.samples.close()  # speaker clips in the temp folder
     time.sleep(0.05)
+
+
+def _process_anyway() -> None:
+    """Tray "Trotzdem jetzt verarbeiten": no pause for the current call."""
+    from callrec.throttle import set_override
+
+    set_override(True)

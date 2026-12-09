@@ -1014,7 +1014,8 @@ class MainWindow:
     def _tick(self) -> None:
         if self.closed:
             return
-        self.win.after(self.POLL_MS, self._tick)
+        # 0.4.4: 4 Hz only while the window is seen during a recording (level meters), else once a second
+        self.win.after(self.POLL_MS if self.visible and self.controller.is_recording else 1000, self._tick)
         try:
             self._update_record_panel()
             self._update_jobs()

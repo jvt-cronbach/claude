@@ -636,7 +636,7 @@ def test_pause_mode_waits_while_a_call_runs(tmp_path: Path, monkeypatch):
         pipeline.run(rec, {"finalize", "transcribe"}, lambda s, f, m: seen.append((s, m)))
     finally:
         th.set_call_active(False)
-    assert ("transcribe", "pausiert – Teams-Anruf läuft") in seen and tr.calls
+    assert ("transcribe", "Verarbeitung pausiert, solange ein Call läuft (Teams-Anruf läuft)") in seen and tr.calls
     # cancelled while paused
     th.set_call_active(True)
     try:

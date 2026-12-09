@@ -25,7 +25,7 @@ function renderIndicator() {
         : al ? `<div class="cd route-alert" role="alert"><b>${esc(al.headline)}</b>
         ${al.can_switch ? `<div class="btn-row"><button class="btn btn-primary btn-sm" data-a="route-switch" tabindex="-1">Umschalten</button></div>` : ""}</div>` : ""}`;
   }
-  const c = document.getElementById("clk"); if (c) c.textContent = clock(r.elapsed);
+  const c = document.getElementById("clk"), txt = clock(r.elapsed); if (c && c.textContent !== txt) c.textContent = txt;
   if (v) { const hd = document.getElementById("cdh"); if (hd) hd.textContent = v.headline; const b = document.getElementById("cdb"); if (b) b.style.width = `${Math.max(0, Math.min(100, v.seconds_left / 30 * 100))}%`; }
 }
 function renderToast() {
@@ -55,14 +55,15 @@ document.addEventListener("click", e => {
 // the companion windows must not answer anything from the keyboard (focus belongs to Teams)
 document.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") e.preventDefault(); }, true);
 // the indicator polls its state only while it is shown (Python pushes "visible"; hidden = no timer at all)
-let visible = true, poll = null;
+let visible = true, poll = null, lastPush = 0;
 function setPolling() {
   const want = kind === "indicator" && booted && visible && document.visibilityState !== "hidden";
-  if (want && !poll) poll = setInterval(async () => { const st = await call("state"); if (st && !st.error) { S.state = st; render(); } }, 1000);
+  // 0.4.4: Python pushes the state once a second; this is only the fallback when pushes stop (after a sleep)
+  if (want && !poll) poll = setInterval(async () => { if (Date.now() - lastPush < 4000) return; const st = await call("state"); if (st && !st.error) { S.state = st; render(); } }, 5000);
   else if (!want && poll) { clearInterval(poll); poll = null; }
 }
 document.addEventListener("visibilitychange", setPolling);
-window.cr = { emit(name, p) { if (name === "state") { S.state = p; render(); } else if (name === "toast") { S.toast = p; render(); } else if (name === "visible") { visible = !!(p && p.on); setPolling(); } }, polling: () => !!poll };
+window.cr = { emit(name, p) { if (name === "state") { lastPush = Date.now(); S.state = p; render(); } else if (name === "toast") { S.toast = p; render(); } else if (name === "visible") { visible = !!(p && p.on); setPolling(); } }, polling: () => !!poll };
 const MQ = matchMedia("(prefers-color-scheme: dark)");
 function theme(mode) { const dark = mode === "dark" || (mode !== "light" && MQ.matches); document.documentElement.dataset.theme = dark ? "dark" : "light"; }
 let booted = false;

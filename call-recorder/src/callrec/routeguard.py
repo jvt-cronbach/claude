@@ -39,17 +39,35 @@ class TopologyProbe:
         self._api: Any = None
 
     def __call__(self) -> Any:
-        from callrec.audio.endpoints import PROBE_LOCK, CoreAudio, read_topology
+        from callrec.audio.endpoints import FAMILY, PROBE_LOCK, CoreAudio, read_topology
 
         if not PROBE_LOCK.acquire(timeout=1.0):
             return None
         try:
             if self._api is None:
                 self._api = CoreAudio()
-            return read_topology(self._api, self.process_names())
+            return read_topology(self._api, self.process_names(), family_cache=FAMILY)
         except Exception:
             log.debug("Geräte der Anruf-App nicht lesbar", exc_info=True)
             self.release()
+            return None
+        finally:
+            PROBE_LOCK.release()
+
+    def light(self) -> Any:
+        """Between two full reads (0.4.4): only the endpoint lists (ids) and the communications defaults -
+        about 10 COM calls instead of ~270, no sessions, no process listing. A connected or removed device
+        or a new Windows default shows here at once and triggers a full read."""
+        from callrec.audio.endpoints import PROBE_LOCK, CoreAudio, light_signature
+
+        if not PROBE_LOCK.acquire(timeout=0.5):
+            return None
+        try:
+            if self._api is None:
+                self._api = CoreAudio()
+            return light_signature(self._api)
+        except Exception:
+            log.debug("Gerätewahl: kurze Abfrage fehlgeschlagen", exc_info=True)
             return None
         finally:
             PROBE_LOCK.release()
@@ -69,12 +87,32 @@ def _beep() -> None:
             winsound.MessageBeep(0x30)  # MB_ICONEXCLAMATION
 
 
+# 0.4.4: the probe interval adapts. Up to 0.4.3 every 2 s for the whole call (full endpoint and session
+# enumeration plus a process listing): 1800 topologies per hour. Now 2 s only while something happens.
+FAST_S = 2.0  # start of a recording, after any change, while a warning or a switch is pending
+QUIET_S = 5.0  # a track has been silent for SILENT_FAST_S (a missing remote side must be noticed early)
+STABLE_S = 10.0  # the picture is unchanged and both tracks have a signal
+START_FAST_S = 20.0  # the first seconds of a recording: always fast
+FAST_AFTER_CHANGE = 3  # probes at FAST_S after a change
+SILENT_FAST_S = 10.0
+
+
+def topo_signature(topo: Any) -> tuple[Any, ...]:
+    """What the guard's decision depends on: endpoints, communications defaults, the call app's sessions
+    and their state (not the peak meters - those change all the time)."""
+    eps = tuple(sorted((f, tuple(e.id for e in v)) for f, v in topo.endpoints.items()))
+    defaults = tuple(sorted(topo.defaults.items()))
+    sessions = tuple(sorted((s.flow, s.endpoint_id, s.pid, s.active) for s in topo.sessions))
+    return eps, defaults, sessions, tuple(sorted(topo.unlisted)), tuple(sorted(topo.unreadable))
+
+
 class RouteRunner:
     def __init__(self, cfg: Callable[[], Any], controller: Any, post: Callable[[Callable[[], object]], None],
                  notify: Callable[[str, str], None] = lambda t, m: None, probe: Callable[[], Any] | None = None,
                  clock: Callable[[], float] = time.monotonic,
                  wall: Callable[[], datetime] = lambda: datetime.now(UTC),
-                 probe_interval_s: float = 2.0, beep: Callable[[], None] = _beep) -> None:
+                 probe_interval_s: float = FAST_S, beep: Callable[[], None] = _beep,
+                 stable_interval_s: float = STABLE_S, light: Callable[[], Any] | None = None) -> None:
         self.cfg = cfg  # -> the AudioConfig
         self.controller = controller
         self.post = post
@@ -84,6 +122,22 @@ class RouteRunner:
         self.clock = clock
         self.wall = wall
         self.probe_interval_s = probe_interval_s
+        self.stable_interval_s = stable_interval_s
+        self.interval_s = probe_interval_s  # the interval chosen after the last probe
+        self.probes = 0  # topologies read (budget tests, ``callrec perf``)
+        self.light_probes = 0
+        self.light = light if light is not None else getattr(probe, "light", None)
+        self._light_sig: Any = None
+        self._last_light = float("-inf")
+        from callrec import perf
+
+        perf.register("Gerätewahl", lambda: {"vollständige Abfragen": self.probes, "kurze Abfragen": self.light_probes,
+                                             "Intervall_s": self.interval_s})
+        self._sig: tuple[Any, ...] | None = None
+        self._fast_left = 0
+        self._started = float("-inf")
+        self.last_topology: Any = None
+        self.last_topology_at = float("-inf")
         self.beep = beep
         self._lock = threading.RLock()
         self._session = 0
@@ -136,17 +190,41 @@ class RouteRunner:
                 self._guard = self._new_guard()
                 self._last_probe = float("-inf")
                 self._notified = set()
+                self._sig = None
+                self._fast_left = 0
+                self._started = now
+                self.interval_s = self.probe_interval_s
+                self.last_topology = None
+                self._light_sig = None
         topo = None
         failed = False
-        if self.probe is not None and now - self._last_probe >= self.probe_interval_s:
+        due = now - self._last_probe >= self.interval_s
+        if self.probe is not None and not due and callable(self.light) \
+                and now - max(self._last_light, self._last_probe) >= self.probe_interval_s:
+            self._last_light = now
+            self.light_probes += 1
+            try:
+                sig = self.light()
+            except Exception:
+                sig = None
+            if sig is not None and self._light_sig is not None and sig != self._light_sig:
+                log.debug("Gerätewahl: Geräte oder Standardgerät geändert - sofort vollständig prüfen")
+                due = True
+        if self.probe is not None and due:
             self._last_probe = now
             self._probe_used = True
+            self.probes += 1
             try:
                 topo = self.probe()
             except Exception:
                 log.debug("Gerätewahl: Abfrage fehlgeschlagen", exc_info=True)
                 topo = None
             failed = topo is None
+            if topo is not None:
+                self.last_topology, self.last_topology_at = topo, now
+                from callrec.audio.endpoints import light_signature_of
+
+                self._light_sig = light_signature_of(topo)
         elif self.probe is not None:
             return []  # the guard decides on fresh topologies only (silence alone is checked with them)
         rec = getattr(c, "recorder", None)
@@ -163,6 +241,8 @@ class RouteRunner:
             self._last_elapsed = elapsed
             switches = guard.update(obs)
             alerts = list(guard.alerts.values())
+            if self.probe is not None:
+                self.interval_s = self._next_interval(guard, topo, now, sil, dead, bool(switches or alerts))
         for sw in switches:
             log.info("Gerätewahl: %s auf %s umschalten (%s)", sw.track, sw.name, sw.reason)
             self.post(functools.partial(self._do_switch, session, sw))
@@ -179,6 +259,42 @@ class RouteRunner:
         return switches
 
     _last_elapsed = 0.0
+
+    def _next_interval(self, guard: RouteGuard, topo: Any, now: float, silent: dict[str, float],
+                       dead: dict[str, float], eventful: bool) -> float:
+        """Fast while something happens, slow while the picture is stable (see :data:`STABLE_S`)."""
+        sig = topo_signature(topo) if topo is not None else None
+        changed = sig is None or sig != self._sig
+        if sig is not None:
+            self._sig = sig
+        if changed or eventful or any(guard.pending(t) for t in ("mic", "remote")) or not topo.complete:
+            self._fast_left = FAST_AFTER_CHANGE
+        if now - self._started < START_FAST_S or any(v > 0 for v in dead.values()):
+            return self.probe_interval_s
+        if self._fast_left > 0:
+            self._fast_left -= 1
+            return self.probe_interval_s
+        if max(silent.values(), default=0.0) >= SILENT_FAST_S:
+            return min(QUIET_S, self.stable_interval_s)
+        return self.stable_interval_s
+
+    def capture_state(self, max_age_s: float) -> Any:
+        """For the auto-stop (0.4.4: no probe of its own while this one runs): the call app's capture
+        sessions from the last topology, as :class:`callrec.autostop.ProbeResult`; None = none fresh."""
+        from callrec.autostop import ProbeResult
+
+        with self._lock:
+            topo, at = self.last_topology, self.last_topology_at
+            if topo is None or not self._session or self.clock() - at > max_age_s:
+                return None
+        caps = [s for s in topo.sessions if s.flow == 1]
+        active = [s for s in caps if s.active]
+        listed = [s.describe() for s in caps]
+        if active:
+            return ProbeResult(True, active[0].describe(), listed)
+        if 1 in topo.unlisted or any(e.id in topo.unreadable for e in topo.endpoints.get(1, [])):
+            return ProbeResult(None, "", listed)  # incomplete: unknown, never "gone"
+        return ProbeResult(False, "", listed)
 
     # -- UI thread -------------------------------------------------------------------------------
     def _do_switch(self, session: int, sw: Switch) -> None:

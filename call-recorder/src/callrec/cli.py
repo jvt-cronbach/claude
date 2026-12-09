@@ -676,6 +676,12 @@ def cmd_devices(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_perf(args: argparse.Namespace) -> int:
+    from callrec import perf
+
+    return perf.main(max(5.0, float(args.seconds)), bool(args.json))
+
+
 def cmd_audio_status(args: argparse.Namespace) -> int:
     """What the running app holds and does with the audio devices (from its status file), optionally
     with a live, read-only listing of the endpoints and sessions."""
@@ -1282,6 +1288,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("devices", help="Audiogeräte anzeigen (initialisiert PortAudio = volle Geräteprüfung)").set_defaults(
         func=cmd_devices)
+    pf2 = sub.add_parser("perf", help="CPU-Last messen (während eines Calls): CallRecorder-Prozesse, Arbeitsprozesse, "
+                         "WebView2, größte andere Prozesse, Ergebnis in einem Satz")
+    pf2.add_argument("--seconds", type=float, default=60.0, help="Messdauer in Sekunden (Standard 60)")
+    pf2.add_argument("--json", action="store_true", help="Ergebnis als JSON")
+    pf2.set_defaults(func=cmd_perf)
     au = sub.add_parser("audio-status", help="Was CallRecorder an Audiogeräten hält und abfragt (Diagnose)")
     au.add_argument("--live", action="store_true", help="zusätzlich Geräte und Audio-Sitzungen jetzt auflisten (nur lesend)")
     au.add_argument("--json", action="store_true", help="Ausgabe als JSON")

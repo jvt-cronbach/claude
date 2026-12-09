@@ -1,18 +1,16 @@
 {
   "schema": 1,
-  "version": "0.4.3",
+  "version": "0.4.4",
   "commit": "1de244ecb0de98cf255b33e6e573524028f472f6",
   "date": "2026-12-09",
   "notes": [
-    "Gegenseite wird nicht mehr unbemerkt verpasst: Bisher wurde die Gegenseite vom Ausgabegerät aufgenommen, das beim Start galt. Wurde während des Calls ein Headset verbunden (oder ging sein Akku aus) und Teams wechselte auf ein anderes Gerät, nahm die Aufnahme weiter das alte, nun stille Gerät auf – die Gegenseite fehlte, ohne Hinweis.",
-    "Gerätewahl nach der Anruf-App: Mikrofon UND Gegenseite werden dort aufgenommen, wo Teams gerade aufnimmt bzw. ausgibt (aktive Sitzung, bei mehreren das zum Mikrofon passende Gerät); ohne Teams-Sitzung wie bisher das Windows-Standardgerät für Kommunikation.",
-    "Während der Aufnahme folgt CallRecorder der Anruf-App: Wechselt Teams das Gerät (Headset verbunden, Akku leer, anderer Lautsprecher in Teams gewählt), wird nach wenigen Sekunden umgeschaltet. Beide Spuren bleiben zeitlich deckungsgleich; die kurze Lücke beim Umschalten wird mit Stille gefüllt und in den Aufnahmedetails vermerkt.",
-    "Deutliche Warnung, wenn eine Spur nichts aufnimmt: Ist die Gegenseite 25 s still, obwohl der Call Ton ausgibt oder am Mikrofon gesprochen wird, erscheint im roten Aufnahmebalken, im Hauptfenster und als Benachrichtigung „Gegenseite wird nicht aufgenommen – Ton läuft über …“ mit „Umschalten“ (optional mit Signalton: audio.alert_sound). Ebenso für das Mikrofon.",
-    "Fest eingestellte Geräte werden respektiert; nutzt Teams ein anderes, warnen Startfrage, Startmeldung und Aufnahmebalken, „Umschalten“ wechselt für diese Aufnahme.",
-    "Vor dem Start zeigt die Startfrage, was aufgenommen wird („Mikrofon: …, Gegenseite: … (Teams gibt hier aus)“); während der Aufnahme steht es unter den Pegelanzeigen.",
-    "Fehlt die Gegenseite ganz oder teilweise, steht das oben im Transkript, in der Zusammenfassung und in den Aufnahmedetails (von–bis); nach der Verarbeitung kommt eine Benachrichtigung statt einer stillschweigend einseitigen Zusammenfassung.",
-    "Neue Aktion „Gegenseite fehlt – aus der Mikrofonspur rekonstruieren“: trennt die Stimmen auf der Mikrofonspur. Sind dort mehrere Stimmen (z. B. Freisprechgerät, Lautsprecher), entsteht ein klar gekennzeichnetes Zusatz-Transkript; sonst wird klar gesagt, dass die Gegenseite verloren ist.",
-    "callrec audio-status --live zeigt die Aufnahme- und Wiedergabe-Sitzungen der Anruf-App je Gerät (mit Pegel) und welche Geräte eine Aufnahme jetzt nähme; die Einrichtung erklärt die Regel."
+    "Rechner bleibt im Call schnell und kühl: Die Verarbeitung der vorigen Aufnahme rechnete bisher während des nächsten Calls mit 5–8 Kernen weiter (Transkription mit halber Kraft, Sprechertrennung ungebremst). Auf Notebooks teilen sich Prozessor und Grafik ein Strom- und Temperaturbudget – Teams ruckelte, der Rechner wurde heiß.",
+    "Neue Standardregel: Auf Rechnern mit Akku pausiert die Verarbeitung, solange ein Call oder eine Aufnahme läuft, und setzt danach von selbst fort; auf PCs ohne Akku läuft sie im Sparmodus (eine Spur, niedrigste Priorität, Windows-Effizienzmodus). Pausiert wird wirklich – auch mitten in Spracherkennung, Transkription und Sprechertrennung.",
+    "„Verarbeitung pausiert, solange ein Call läuft“ steht im Hauptfenster; „Trotzdem jetzt verarbeiten“ (dort und im Tray-Menü) hebt die Pause für den laufenden Call auf. Einstellbar unter Verarbeitung › „Während eines Anrufs“.",
+    "Lange Pausen belegen keinen Speicher mehr: Ein seit 15 Minuten pausierter Arbeitsprozess wird beendet; nach dem Call geht die Transkription an derselben Stelle weiter, fertige Teile werden nicht noch einmal berechnet.",
+    "Weniger Abfragen während der Aufnahme: Gerätewahl und Aufnahme-Ende lesen Geräte und Teams-Sitzungen nur noch alle 5–10 s, wenn sich nichts ändert (bei Änderungen weiter alle 2 s), gemeinsam statt doppelt, ohne jedes Mal alle Prozesse aufzulisten.",
+    "Leichtere Oberfläche während der Aufnahme: kein pulsierender Punkt mehr, Pegelanzeigen ohne Neuberechnung des Layouts, keine Aktualisierung bei minimiertem oder verstecktem Fenster, die Aufnahme-Anzeige nur noch einmal pro Sekunde.",
+    "Neu: Lastmessung ohne Zusatzwerkzeuge – callrec perf --seconds 60 oder „Last messen“ in der Audio-Diagnose zeigt die CPU-Last je CallRecorder-Prozess (App, WebView2, Arbeitsprozesse mit Threads), die größten anderen Prozesse, ob die Verarbeitung pausiert, und ein Ergebnis in einem Satz."
   ],
   "python": ">=3.12,<3.14"
 }

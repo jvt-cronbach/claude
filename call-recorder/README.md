@@ -1198,9 +1198,68 @@ Wortzeiten bleiben in allen Profilen an: Sie ordnen jedes Wort der richtigen Sti
 etwa 2 %). Wer vor 0.4 eigene Werte eingestellt hatte, behält sie (Profil „Eigene Einstellungen“);
 unveränderte Standardwerte wurden auf „Ausgewogen“ umgestellt.
 
-**Während eines Anrufs** (Teams nutzt das Mikrofon) oder einer Aufnahme arbeitet die Transkription mit etwa
-der Hälfte der Kerne weiter – oder hält an (`processing.during_call = "pause"`). **Akkubetrieb und
-Energiesparmodus** drosseln den Prozessor stark; die Einstellungen weisen darauf hin.
+**Während eines Anrufs** (Teams nutzt das Mikrofon) oder einer Aufnahme: siehe
+[Last während eines Calls](#last-während-eines-calls-seit-044) – auf Notebooks pausiert die Verarbeitung
+seit 0.4.4 standardmäßig. **Akkubetrieb und Energiesparmodus** drosseln den Prozessor stark; die
+Einstellungen weisen darauf hin.
+
+### Last während eines Calls (seit 0.4.4)
+
+Bis 0.4.3 rechnete die Verarbeitung der vorigen Aufnahme während des nächsten Calls mit „halber Kraft“
+weiter: eine von zwei Whisper-Spuren (auf 8 Kernen 3 Threads) plus die gleichzeitige Sprechertrennung
+(2 Threads, nie gedrosselt), bei der Spracherkennung sogar beide Spuren – also 5–8 Kerne Dauerlast neben
+einem Teams-Videocall. Niedrige Priorität hilft dagegen nicht: Prozessor und integrierte Grafik teilen sich
+auf Notebooks ein Strom- und Temperaturbudget; wird es ausgeschöpft, takten alle Kerne und die Grafik
+herunter – auch die, auf denen Teams läuft. Der Rechner wird heiß, Bild und Ton ruckeln.
+
+**Regel seit 0.4.4** (`processing.during_call = "auto"`, Standard):
+
+| Rechner | während eines Calls oder einer Aufnahme |
+|---|---|
+| mit Akku (Notebook, Tablet – auch am Netzteil) | **pausieren**: nichts wird gerechnet; weiter, sobald der Call vorbei ist |
+| ohne Akku (Desktop-PC) | **Sparmodus**: eine Spur, niedrigste Priorität, Windows-Effizienzmodus (EcoQoS) |
+
+„Call“ heißt: eine Aufnahme läuft, oder die Call-Erkennung sieht Teams am Mikrofon (Abschnitt 7e; ist die
+Erkennung aus, zählen nur Aufnahmen). Pausiert wird wirklich: zwischen den Schritten, zwischen zwei
+Abschnitten der Spracherkennung, zwischen zwei 30-s-Fenstern der Transkription und mitten in der
+Sprechertrennung. Ein pausierter Arbeitsprozess hält das Modell (~1,6 GB) – nach 15 Minuten Pause wird er
+beendet (`processing.unload_after_minutes`); nach dem Call geht die Transkription an derselben Stelle weiter
+(fertige Teile werden nicht noch einmal transkribiert, `data\asr_checkpoint`). So sammeln sich auch bei
+mehreren Calls hintereinander keine wartenden Prozesse an.
+
+Im Hauptfenster steht dann „Verarbeitung pausiert, solange ein Call läuft“; **„Trotzdem jetzt
+verarbeiten“** (dort und im Tray-Menü) hebt die Pause für den laufenden Call auf. Andere Einstellungen:
+`pause` (immer anhalten), `gentle` (Sparmodus), `reduce` (wie bis 0.4.3). Wer `reduce` nie bewusst gewählt
+hat (alter Standardwert in der config.toml), bekommt `auto`.
+
+Außerdem kostet die Aufnahme selbst seit 0.4.4 deutlich weniger:
+
+| Was läuft während eines Calls | Intervall | vorher (0.4.3) | jetzt (0.4.4) |
+|---|---|---|---|
+| Transkription/Sprechertrennung des vorigen Calls (Notebook) | dauernd | 5–8 Kerne Dauerlast | pausiert (0 %) |
+| Gerätewahl: alle Geräte und Teams-Sitzungen lesen | 2 s | 1800 vollständige Abfragen/h, je eine Prozessliste | ~600–800/h (2 s nur nach Änderungen, sonst 5–10 s) + kurze Abfragen (nur Geräte-IDs) |
+| Aufnahme-Ende: Teams-Mikrofon prüfen | 3 s | eigene Abfrage + Prozessliste | nutzt die Abfrage der Gerätewahl |
+| Prozessliste der Anruf-App (psutil) | 2 s + 3 s | ~3000 Listen/h | ~60/h (Windows: ein Toolhelp-Aufruf) |
+| Gerätenamen (Eigenschaftsspeicher) | je Abfrage und Gerät | jedes Mal | einmal je Gerät |
+| Live-Zustand an das Hauptfenster | 250 ms | auch minimiert/verdeckt | 4×/s nur sichtbar, sonst nicht |
+| Live-Zustand an die Aufnahme-Anzeige | 250 ms + eigene Abfrage 1 s | 5×/s, dazu Größe/Topmost (Win32) jedes Mal | 1×/s, Win32 nur bei Änderung |
+| pulsierender roter Punkt, Pegel-Animation | 60 Bilder/s | dauernd (Hauptfenster und Anzeige) | statisch, Pegel ohne Layout |
+| Aufnahme (Schreiben, Pegel, Lücken, soxr) | je Puffer | ~10 CPU-s je Stunde | unverändert |
+
+**Selbst messen** – während eines Calls, ohne weitere Werkzeuge:
+
+```powershell
+.venv\Scripts\python -m callrec perf --seconds 60
+```
+
+oder *Einrichtung → Audio-Diagnose → „Last messen (20 s)“*. Ausgegeben werden die CPU-Last je
+CallRecorder-Prozess (App, WebView2 nach Art, jeder Arbeitsprozess mit Threads), die größten anderen
+Prozesse, ob die Verarbeitung läuft oder pausiert (und warum), Akku/Energiesparmodus, die Schleifen der App
+pro Stunde und ein Ergebnis in einem Satz, z. B. „Hauptlast: Transkriptions-Arbeitsprozess mit 4 Threads“
+oder „CallRecorder verursacht wenig Last; Hauptlast außerhalb: ms-teams.exe“. Die Messung selbst kostet
+etwa zwei Prozesslisten. Im Task-Manager heißen App und Arbeitsprozesse beide „Python“; unterscheiden lassen
+sie sich auf der Registerkarte *Details* (Spalte „Befehlszeile“ einblenden: `-m callrec.asr.worker` =
+Transkription, `-m callrec.speakers.worker` = Sprechertrennung) – die PIDs stehen auch in `callrec perf`.
 
 **Messen:** *Einstellungen → Transkription → Geschwindigkeit messen* oder `callrec benchmark`. Ein 90-s-Ausschnitt
 der neuesten Aufnahme (die Stelle mit der meisten Sprache) läuft durch die Thread-Aufteilungen und Profile;
@@ -1391,6 +1450,7 @@ Umgebung):
 | `login`, `logout`, `whoami` | Microsoft-Anmeldung |
 | `event [--ics F]` | zeigt den Termin, der jetzt gewählt würde |
 | `devices` | Audiogeräte und aktuelle Auswahl (initialisiert PortAudio = vollständiger Gerätetest) |
+| `perf [--seconds S] [--json]` | CPU-Last während eines Calls messen: CallRecorder-Prozesse (App, WebView2, Arbeitsprozesse mit Threads), größte andere Prozesse, Verarbeitung läuft/pausiert, Strom, Ergebnis in einem Satz (Abschnitt 9, „Last während eines Calls“) |
 | `audio-status [--live] [--json] [--forget-endpoints]` | Was die laufende App an Audiogeräten hält und abfragt (Modus, abgefragtes Gerät, Anzahl Abfragen, letzte Ergebnisse/Fehler, letztes Aufwachen, Arbeitsprozesse); `--live` listet zusätzlich alle Audiogeräte und Sitzungen (nur lesend); `--forget-endpoints` vergisst gemerkte Teams-Geräte (Abschnitt 7e) |
 | `models [download] [--whisper] [--model M]` | Modelle vorab laden; Whisper mit Fortschritt, Abbruch mit Strg+C, erneuter Aufruf setzt fort. „Fertig.“ erscheint nur, wenn das Modell danach vollständig und offline ladbar ist – sonst Fehlermeldung und Exit-Code ≠ 0 |
 | `models list` | installierte Whisper-Modelle mit Größe, Vollständigkeit und Resten abgebrochener Downloads; `*` = wird verwendet |
@@ -1442,7 +1502,8 @@ Wichtige Einstellungen:
 | `transcription.vad_threshold` / `vad_min_silence_ms` / `vad_speech_pad_ms` | `0.5` / `2000` / `400` | Sprachaktivitätserkennung |
 | `transcription.profile` | `ausgewogen` | `schnell`, `ausgewogen`, `genau` oder `eigene` (dann gelten `beam_size`, `temperature_fallback`, `vad_*`, `language_detection_windows`) |
 | `transcription.cpu_threads` / `parallel_lanes` | `0` / `0` | Whisper-Threads insgesamt und parallele Spuren; `0` = automatisch (alle physischen Kerne, 2 Spuren ab 4 Kernen, bzw. Ergebnis von `callrec benchmark`) |
-| `processing.during_call` | `reduce` | während eines Anrufs/einer Aufnahme: `reduce` = mit etwa der Hälfte der Kerne weiter, `pause` = anhalten |
+| `processing.during_call` | `auto` | während eines Anrufs/einer Aufnahme: `auto` = auf Notebooks `pause`, ohne Akku `gentle`; `pause` = anhalten; `gentle` = eine Spur, niedrigste Priorität, Effizienzmodus; `reduce` = etwa die Hälfte der Kerne (bis 0.4.3) |
+| `processing.unload_after_minutes` | `15` | ein so lange pausierter Arbeitsprozess wird beendet (gibt ~1,6 GB frei) und setzt nach dem Call fort; `0` = nie |
 | `processing.parallel_diarization` | `auto` | Sprechertrennung gleichzeitig mit der Transkription: `auto` (Messung, sonst ab 6 Kernen), `on`, `off` |
 | `transcription.beam_size` | `5` | Suchbreite (nur bei Profil `eigene`) |
 | `transcript.timestamp_format` | `hh:mm:ss` | `hh:mm:ss`, `mm:ss`, `none` |
@@ -1524,6 +1585,11 @@ KI-Anbieter übertragen; Transkripte nur im zuvor genannten Fall.
 
 Zuerst ins Protokoll schauen: Hauptfenster *Datei → Protokolldatei öffnen*. Für die Transkription
 gibt es zusätzlich `data\asr_mic.log` / `data\asr_remote.log` im Aufnahmeordner.
+
+**Rechner im Call heiß oder langsam.** Während des Calls `callrec perf --seconds 60` ausführen (oder
+*Audio-Diagnose → Last messen*): Das Ergebnis nennt die Hauptlast. Steht dort ein Arbeitsprozess, obwohl ein
+Call läuft, ist `processing.during_call` auf `reduce`/`gentle` gestellt – `auto` oder `pause` wählen.
+Siehe Abschnitt 9, „Last während eines Calls“.
 
 **Gegenseite ist stumm / falsches Gerät.** CallRecorder schneidet das Ausgabegerät mit, auf
 dem Teams aktiv ausgibt, sonst das Windows-Standardgerät für *Kommunikation*, und folgt Teams

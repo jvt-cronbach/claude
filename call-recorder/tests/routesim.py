@@ -113,7 +113,17 @@ class World:
             def forget(self, endpoint_id: str) -> None:
                 pass
 
+            def endpoint_ids(self, flow: int) -> list[str]:
+                names = world.capture if flow == E_CAPTURE else world.render
+                return [eid(flow, n) for n in names if n not in world.hidden]
+
         return Api()
+
+    def light(self) -> Any:
+        from callrec.audio.endpoints import light_signature
+
+        self.light_calls = getattr(self, "light_calls", 0) + 1
+        return light_signature(self.api())
 
     def topology(self) -> Any:
         return read_topology(self.api(), [], family=dict(FAMILY))
@@ -177,6 +187,8 @@ class Ctl:
 class Result:
     name: str
     seed: int
+    probes: int = 0  # full topology reads (0.4.4 budget)
+    light_probes: int = 0
     switches: list[tuple[float, str, str, str]] = field(default_factory=list)
     reopens: int = 0  # reopening the same device after its stream died (legitimate)
     false_switches: int = 0
@@ -188,7 +200,7 @@ class Result:
 
 def _runner(ctl: Ctl, world: World, cfg: AudioConfig, clock: list[float]) -> RouteRunner:
     return RouteRunner(lambda: cfg, ctl, lambda fn: fn(), probe=world.topology, clock=lambda: clock[0],
-                       probe_interval_s=2.0, beep=lambda: None)
+                       probe_interval_s=2.0, beep=lambda: None, light=world.light)
 
 
 def _base_sessions(world: World) -> None:
@@ -352,6 +364,7 @@ def normal_call(seed: int, duration_s: int = 3600, peaks_readable: bool | None =
     res.alerts = [(e["t"], e["track"], e.get("detail", "")) for e in guard.events if e["action"] == "alert"]
     guard.finish(duration_s)
     res.missing = {k: list(v) for k, v in guard.missing.items() if v}
+    res.probes, res.light_probes = runner.probes, runner.light_probes
     return res
 
 

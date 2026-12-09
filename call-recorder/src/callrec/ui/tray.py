@@ -74,6 +74,8 @@ class TrayIcon:
             item(lambda i: "Aufnahme beenden" if self.recording else "Aufnahme starten …", act("toggle")),
             pystray.Menu.SEPARATOR,
             item("Letzte Aufnahme: Zusammenfassung an SharePoint übergeben \u2026", act("handoff_last")),
+            item("Trotzdem jetzt verarbeiten", act("process_anyway"),
+                 visible=lambda i: "process_anyway" in self.actions and "pausiert, solange ein Call" in self.status),
             item("Laufende Verarbeitung abbrechen", act("cancel_processing"),
                  visible=lambda i: bool(self.status) and not self.recording),
             pystray.Menu.SEPARATOR,

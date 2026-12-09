@@ -862,7 +862,7 @@ def test_autostop_probes_only_the_recordings_endpoint(monkeypatch: pytest.Monkey
 
     api = FakeApi(sessions={COMM: [SessionInfo(4711, 0)]})
     monkeypatch.setattr(endpoints, "CoreAudio", lambda: api)
-    monkeypatch.setattr(endpoints, "call_app_family", lambda names: {4711: "ms-teams.exe"})
+    monkeypatch.setattr(endpoints, "FAMILY", endpoints.FamilyCache(rows=lambda: [(4711, 1, "ms-teams.exe")]))
     scans: list[int] = []
     other = wasapi.CallAppSession("Headset 2", "ms-teams.exe", 4711, True, HEADSET2)
     monkeypatch.setattr(wasapi, "call_app_sessions", lambda flow, names, errors=None: scans.append(1) or [other])
@@ -881,5 +881,5 @@ def test_autostop_probes_only_the_recordings_endpoint(monkeypatch: pytest.Monkey
     assert {c[1] for c in api.calls if c[0] == "sessions"} == {COMM, HEADSET2}
     probe.release()
     assert api.released
-    monkeypatch.setattr(endpoints, "call_app_family", lambda names: {})
+    monkeypatch.setattr(endpoints, "FAMILY", endpoints.FamilyCache(rows=lambda: []))
     assert probe().active is False  # no Teams process: no audio API at all

@@ -107,7 +107,26 @@ class Housekeeping:
             "children": children.describe_children(),
             "children_reaped": list(children.ACTIVE.reaped[-10:]),
             "watchdog_checks": self.watchdog.checks,
+            "at_epoch": time.time(),
+            "loops": self._loops(),
+            "throttle": self._throttle(),
         }
+
+    @staticmethod
+    def _loops() -> dict[str, Any]:
+        from callrec import perf
+
+        return perf.loop_counters()
+
+    def _throttle(self) -> dict[str, Any]:
+        from callrec import throttle
+
+        cfg = getattr(self.controller, "cfg", None)
+        mode = getattr(getattr(cfg, "processing", None), "during_call", "auto")
+        try:
+            return throttle.current(str(mode)).to_dict()
+        except Exception:  # noqa: BLE001
+            return {}
 
     def write_status(self) -> None:
         try:

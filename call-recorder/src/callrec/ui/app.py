@@ -373,6 +373,7 @@ def _run_tk(cfg: Config, log_file: Any, start_minimized: bool, fallback_notice: 
         "toggle": actions.toggle,
         "handoff_last": lambda: actions.handoff(None),
         "cancel_processing": lambda: actions.cancel_processing(None),
+        "process_anyway": _process_anyway,
         "settings": actions.settings,
         "quit": quit_app,
     }
@@ -469,3 +470,10 @@ def enable_dpi_awareness(per_monitor: bool = False) -> None:
             ctypes.windll.user32.SetProcessDPIAware()  # type: ignore[attr-defined]
         except Exception:
             log.debug("DPI-Awareness nicht setzbar", exc_info=True)
+
+
+def _process_anyway() -> None:
+    """Tray "Trotzdem jetzt verarbeiten": no pause for the current call."""
+    from callrec.throttle import set_override
+
+    set_override(True)

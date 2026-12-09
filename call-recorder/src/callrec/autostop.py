@@ -346,7 +346,7 @@ class WindowsProbe:
         return call_app_sessions(E_CAPTURE, self.process_names(), errors=errors)
 
     def __call__(self) -> ProbeResult:
-        from callrec.audio.endpoints import PROBE_LOCK, SESSION_ACTIVE, CoreAudio, call_app_family
+        from callrec.audio.endpoints import FAMILY, PROBE_LOCK, SESSION_ACTIVE, CoreAudio
         from callrec.audio.wasapi import CallAppSession
 
         errors: list[str] = []
@@ -356,7 +356,7 @@ class WindowsProbe:
             ids = list(self.targets())
             if not ids:  # endpoint unknown (resolution failed): the full scan, as before 0.4.2
                 return probe_result(self._full_scan(errors), errors)
-            family = call_app_family(self.process_names())
+            family = FAMILY.get(self.process_names())
             if not family:  # no Teams process: Teams has no session anywhere (no audio API needed)
                 return probe_result([], errors)
             if self._api is None:
@@ -453,6 +453,12 @@ class AutoStopRunner:
         self._message = ""
         self._ctx: Any = None
         self._probe_used = False
+        self.own_probes = 0  # probes of its own (budget tests, ``callrec perf``)
+        self.shared_probes = 0  # results taken from the route guard's topology
+        from callrec import perf
+
+        perf.register("Aufnahme-Ende", lambda: {"eigene Abfragen": self.own_probes,
+                                                "von der Gerätewahl übernommen": self.shared_probes})
         # 0.4.3: the device follower (callrec.routeguard.RouteRunner) runs on this thread, too - one COM
         # thread for every probe during a recording
         self.route: Any = None
@@ -514,6 +520,9 @@ class AutoStopRunner:
             log.exception("Gerätewahl während der Aufnahme: Prüfung fehlgeschlagen")
 
     # -- one poll ------------------------------------------------------------
+    # the route guard's topology is used while it is at most this old (its interval is up to 10 s)
+    ROUTE_MAX_AGE_S = 15.0
+
     def _poll_probe(self, now: float) -> ProbeResult:
         cfg = self.cfg()
         if self.probe is None or not cfg.call_app_session:
@@ -521,6 +530,17 @@ class AutoStopRunner:
         if now - self._last_probe < self.probe_interval_s:
             return self._probe_state
         self._last_probe = now
+        route = self.route
+        shared = route.capture_state(self.ROUTE_MAX_AGE_S) if route is not None and hasattr(route, "capture_state") \
+            else None
+        if shared is not None:  # 0.4.4: one enumeration for both (the guard reads every capture endpoint anyway)
+            self.shared_probes += 1
+            if not self._logged_sessions and shared.sessions:
+                self._logged_sessions = True
+                log.info("Mikrofon-Sitzungen der Anruf-App: %s", "; ".join(shared.sessions))
+            self._probe_state = shared
+            return shared
+        self.own_probes += 1
         self._enter_context()
         self._probe_used = True
         try:

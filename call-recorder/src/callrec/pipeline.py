@@ -471,11 +471,13 @@ class Pipeline:
         from callrec.speakers.threads import physical_cores
 
         reserve = PARALLEL_DIAR_THREADS if self._parallel is not None and physical_cores() > PARALLEL_DIAR_THREADS else 0
+        extra: dict[str, Any] = {}
+        if _accepts(transcriber.transcribe_session, "unload_after_s"):
+            extra["unload_after_s"] = self.cfg.processing.unload_after_minutes * 60.0
         res = transcriber.transcribe_session(
             tracks, {t: rec.asr_path(t) for t in tracks}, language=spec, work_dir=rec.data_dir,
             initial_prompt=prompt, hotwords=hotwords, progress=session_progress, profile=self._profile,
-            reserve_threads=reserve, during_call=self.cfg.processing.during_call,
-            unload_after_s=self.cfg.processing.unload_after_minutes * 60.0)
+            reserve_threads=reserve, during_call=self.cfg.processing.during_call, **extra)
         decision = dict(res.decision or {})
         result.language_note = str(decision.get("reason") or "")
         log.info("Sprache %s: %s", rec.folder.name, result.language_note)

@@ -412,6 +412,10 @@ class Controller:
             finally:
                 with self._lock:
                     self._stopping -= 1
+                from callrec.speakers.threads import set_recording_active
+
+                # here, not only at the end: a stop that raises must never leave the processing paused for good
+                set_recording_active(False)
         stopped_at = self.clock().astimezone().isoformat()
         info: dict[str, Any] = {}
         if self.stop_info is not None:
