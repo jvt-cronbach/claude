@@ -285,6 +285,10 @@ class Pipeline:
             raise FileNotFoundError("Das Audio dieser Aufnahme wurde gelöscht – neu transkribieren oder Sprecher neu "
                                     "trennen ist nicht mehr möglich.")
         result = ProcessResult()
+        # an extra step on request ("reconstruct") runs on a finished recording: its outcome must not turn the
+        # recording's own processing state into "error"/"done" (list, retention and "Jetzt verarbeiten" read it)
+        extra_only = wanted <= set(EXTRA_STEPS)
+        prev_status = (meta0.get("processing") or {}).get("status")
         rec.update_meta(["processing", "status"], "running")
         import time
 
@@ -319,8 +323,17 @@ class Pipeline:
 
                 cancel_running_workers()
             self._join_parallel()
-            rec.update_meta(["processing", "status"], "cancelled" if is_cancellation(exc) else f"error: {exc}")
+            if extra_only:
+                rec.update_meta(["processing", "status"], prev_status)
+                if "reconstruct" in wanted and not is_cancellation(exc):
+                    rec.update_meta(["processing", "reconstruction"], {"status": "failed", "error": str(exc),
+                                                                       "at": _now_iso()})
+            else:
+                rec.update_meta(["processing", "status"], "cancelled" if is_cancellation(exc) else f"error: {exc}")
             raise
+        if extra_only:
+            rec.update_meta(["processing", "status"], prev_status)
+            return result
         self._record_timings(rec, steps_s, time.monotonic() - started)
         rec.update_meta(["processing", "status"], "done")
         rec.update_meta(["processing", "last_run"], _now_iso())

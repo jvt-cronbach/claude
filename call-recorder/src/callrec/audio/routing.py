@@ -37,6 +37,10 @@ TRACK_FLOW = {"mic": E_CAPTURE, "remote": E_RENDER}
 TRACK_NAMES = {"mic": "Mikrofon", "remote": "Gegenseite"}
 PEAK_SOUND = 0.003  # session peak meter (0..1) above about -50 dBFS: the call is producing sound
 CONFIRM_OBSERVATIONS = 2  # the call app must be seen on another endpoint this many probes in a row
+# ... and this many when the recorded endpoint is still the same physical device as where the call app
+# captures/renders in the OTHER direction (the call evidently still runs there: a restart of one of Teams'
+# streams for a second or two, with a ringtone or a screen share active elsewhere, must not move it)
+CONFIRM_OBSERVATIONS_ANCHORED = 5
 SWITCH_BACKOFF_S = 20.0  # after a failed switch, wait this long before trying the same target again
 CONVERSATION_WINDOW_S = 30.0
 CONVERSATION_MIN_S = 8.0  # loud seconds on the mic track within the window = a conversation is going on
@@ -80,6 +84,13 @@ class Topology:
     sessions: list[CallSession] = field(default_factory=list)
     complete: bool = True  # False: an endpoint/session could not be read
     app_running: bool = True  # a process of the call app runs
+    unlisted: set[int] = field(default_factory=set)  # flows whose endpoint list failed or skipped a device
+    unreadable: set[str] = field(default_factory=set)  # endpoint ids whose sessions could not be read
+
+    def reliable_for(self, *endpoint_ids: str) -> bool:
+        """Both endpoint lists were read in full and the sessions of these endpoints, too: only such a
+        picture may move a recording (a read that failed half-way never switches)."""
+        return not self.unlisted and not any(e and e in self.unreadable for e in endpoint_ids)
 
     def name(self, eid: str) -> str:
         for eps in self.endpoints.values():
@@ -272,6 +283,7 @@ class Observation:
     mic_talk_s: float  # loud seconds on the mic track within the last CONVERSATION_WINDOW_S
     dead_s: dict[str, float] = field(default_factory=dict)  # seconds a track's stream delivers nothing
     topology: Topology | None = None  # None = not probed this round / unknown
+    probe_failed: bool = False  # a topology read was due but failed (as opposed to: no probing at all)
 
 
 @dataclass
@@ -293,6 +305,7 @@ class RouteGuard:
     _pending: dict[str, str] = field(default_factory=dict)  # track -> target id of a switch in progress
     _failed: dict[tuple[str, str], float] = field(default_factory=dict)  # (track, eid) -> elapsed of the failure
     _open_gap: dict[str, float] = field(default_factory=dict)  # track -> elapsed the missing part began
+    _evidence: dict[str, int] = field(default_factory=dict)  # track -> rounds in a row with evidence of a wrong device
     last_plan: RoutePlan | None = None
 
     # -- bookkeeping ----------------------------------------------------------------------------
@@ -344,9 +357,20 @@ class RouteGuard:
         if topo is not None:
             plan_now = plan(topo, current_mic=self.current["mic"][0], current_remote=self.current["remote"][0])
             self.last_plan = plan_now
+        # a read that failed half-way (an endpoint list or the sessions of a recorded endpoint) never moves
+        # the recording; and while a switch runs (a new PortAudio initialisation stops BOTH streams) the
+        # other track is not judged either
+        decide = topo is not None and topo.reliable_for(self.current["mic"][0], self.current["remote"][0]) \
+            and not self._pending
+        if decide and topo is not None:
+            for track in ("mic", "remote"):
+                cid = self.current[track][0]
+                if cid and not topo.present(cid) and obs.dead_s.get(track, 0.0) <= 0.0:
+                    decide = False  # not listed, but our stream on it runs: a glitch of the listing
         for track in ("mic", "remote"):
-            if topo is None:  # not probed / unreadable: switches and mismatch state stay as they are
-                self._silence_check(track, obs, topo, plan_now)
+            if topo is None or not decide:  # switches and mismatch state stay as they are
+                self._silence_check(track, obs, topo if decide else None, plan_now if decide else None,
+                                    held=topo is None and obs.probe_failed or topo is not None)
                 continue
             cur_id = self.current[track][0]
             target = plan_now.auto(track) if plan_now is not None else None
@@ -357,7 +381,9 @@ class RouteGuard:
             # 1) the call app uses another endpoint (seen CONFIRM_OBSERVATIONS times in a row)
             want = None
             if target is not None and target.endpoint_id and target.endpoint_id != cur_id and topo is not None:
-                gone = dead or (bool(cur_id) and not topo.present(cur_id))
+                # gone: the stream died, or the endpoint is no longer listed AND the stream says so too (a
+                # stream that still runs proves the device is there - a listing glitch moves nothing)
+                gone = dead or (bool(cur_id) and not topo.present(cur_id) and obs.dead_s.get(track, 0.0) > 0.0)
                 # render: only while a call runs (Teams captures) - a ringtone on the "secondary ringer"
                 # before the call is joined must not move the recording away from the headset
                 in_call = track == "mic" or any(s.active for s in topo.of(E_CAPTURE))
@@ -376,10 +402,15 @@ class RouteGuard:
                 self._seen[track] = (want.endpoint_id, n + 1 if eid == want.endpoint_id else 1,
                                      first if eid == want.endpoint_id else el)
             seen = self._seen.get(track)
-            confirmed = seen is not None and seen[1] >= CONFIRM_OBSERVATIONS
+            need = CONFIRM_OBSERVATIONS
+            if want is not None and want.endpoint_id != cur_id and not dead \
+                    and self._anchored(track, topo, cur_id, want.endpoint_id):
+                need = CONFIRM_OBSERVATIONS_ANCHORED
+            confirmed = seen is not None and seen[1] >= need
             if want is not None and confirmed and seen is not None:
                 if track == "remote" or self.silent(obs, track) >= SIGNAL_BACK_S or dead:
-                    self._open(track, seen[2])
+                    # a dead stream stopped recording when it died, not when the guard first noticed it
+                    self._open(track, min(seen[2], el - obs.dead_s.get(track, 0.0)) if dead else seen[2])
                 failed_at = self._failed.get((track, want.endpoint_id))
                 backoff = failed_at is not None and el - failed_at < SWITCH_BACKOFF_S
                 reopen = want.endpoint_id == cur_id
@@ -399,13 +430,27 @@ class RouteGuard:
         return out
 
     @staticmethod
+    def _anchored(track: str, topo: Topology, cur_id: str, target_id: str) -> bool:
+        """The recorded endpoint is the same device as an endpoint the call app is ACTIVE on in the other
+        direction, the target is not."""
+        other = E_RENDER if track == "mic" else E_CAPTURE
+        names = [s.endpoint for s in topo.of(other, active=True)]
+        cur, tgt = topo.name(cur_id), topo.name(target_id)
+        return bool(cur) and topo.present(cur_id) and any(paired(cur, n) for n in names) \
+            and not any(paired(tgt, n) for n in names)
+
+    @staticmethod
     def silent(obs: Observation, track: str) -> float:
         return float(obs.silent_s.get(track, 0.0))
 
-    def _silence_check(self, track: str, obs: Observation, topo: Topology | None, p: RoutePlan | None) -> None:
+    def _silence_check(self, track: str, obs: Observation, topo: Topology | None, p: RoutePlan | None,
+                       held: bool = False) -> None:
+        """``held``: no usable picture this round (a read failed): no new warning, the count of rounds with
+        evidence stays as it is (only a signal coming back ends a warning)."""
         el = obs.elapsed_s
         silent = self.silent(obs, track)
         if silent < SIGNAL_BACK_S:  # signal (back): warning over, a missing part ends here
+            self._evidence.pop(track, None)
             if track in self.alerts and self.alerts[track].kind == "silence":
                 self.alerts.pop(track)
                 self._event(el, "alert_cleared", track, detail="Signal wieder vorhanden")
@@ -413,25 +458,57 @@ class RouteGuard:
             if not self.pending(track) and not (seen is not None and seen[1] >= CONFIRM_OBSERVATIONS):
                 self._close(track, max(0.0, el - silent), "Signal wieder vorhanden")
             return
+        if held:
+            return
         if self.pending(track) or silent < self.alert_after_s:
+            self._evidence.pop(track, None)
             return
         if track in self.alerts and self.alerts[track].kind == "mismatch":
             return
         cur_id, cur_name = self.current[track]
         target = p.auto(track) if p is not None else None
-        elsewhere = target is not None and target.certain and target.endpoint_id != cur_id
+        elsewhere = target is not None and target.certain and target.endpoint_id != cur_id \
+            and not (topo is not None and self._anchored(track, topo, cur_id, target.endpoint_id)
+                     and self._seen.get(track, ("", 0, 0.0))[1] < CONFIRM_OBSERVATIONS_ANCHORED)
         if track == "remote":
+            # evidence that the call's sound goes somewhere else than the recorded endpoint:
+            # * Teams renders elsewhere (the plan), or produces sound (readable peak) on another endpoint;
+            # * Teams' session HERE produces sound, but the loopback hears nothing;
+            # * a conversation runs on the mic - only when there is no picture of the sessions at all (no
+            #   probing) or Teams renders nowhere here during a call; with Teams rendering right here a
+            #   silent remote side is just silent (the user presents, hold, waiting room)
+            # (sound of Teams on another endpoint counts only while Teams renders nothing here: its ringtones
+            # and notification sounds go to the "secondary ringer" while the call itself plays here)
+            here_active = topo is not None and any(s.active and s.endpoint_id == cur_id for s in topo.of(E_RENDER))
             here_sound = topo is not None and any(s.sounding for s in topo.of(E_RENDER) if s.endpoint_id == cur_id)
-            other_active = topo is not None and any(s.active and s.endpoint_id != cur_id and (s.peak is None or s.sounding)
-                                                    for s in topo.of(E_RENDER))
-            call_on = topo is None or any(s.active for s in topo.sessions)
-            conversation = obs.mic_talk_s >= CONVERSATION_MIN_S and call_on
-            if not (elsewhere or other_active or here_sound or conversation):
-                return
+            other_sound = topo is not None and not here_active \
+                and any(s.sounding and s.endpoint_id != cur_id for s in topo.of(E_RENDER))
+            if topo is None:
+                talk_counts = True
+            else:
+                in_call = any(s.active for s in topo.of(E_CAPTURE))
+                talk_counts = in_call and not here_active
+            conversation = obs.mic_talk_s >= CONVERSATION_MIN_S and talk_counts
+            evidence = elsewhere or other_sound or here_sound or conversation
+            strong = elsewhere or here_sound
         else:
-            other_capture = topo is not None and any(s.active and s.endpoint_id != cur_id for s in topo.of(E_CAPTURE))
-            if not (elsewhere or other_capture):
-                return
+            # another active capture of Teams (a second window's pre-join preview) counts only while Teams
+            # captures nothing on the recorded microphone
+            here_active = topo is not None and any(s.active and s.endpoint_id == cur_id for s in topo.of(E_CAPTURE))
+            other_capture = topo is not None and not here_active \
+                and any(s.active and s.endpoint_id != cur_id for s in topo.of(E_CAPTURE))
+            evidence = elsewhere or other_capture
+            strong = elsewhere
+        if not evidence:
+            self._evidence.pop(track, None)
+            return
+        # seen in two rounds in a row (a notification sound lasts one probe); evidence that only holds while
+        # Teams has no active session on the recorded endpoint needs about 10 s (Teams restarting one of its
+        # streams leaves it without one for a second or two)
+        self._evidence[track] = self._evidence.get(track, 0) + 1
+        need = CONFIRM_OBSERVATIONS if strong or topo is None else CONFIRM_OBSERVATIONS_ANCHORED
+        if self._evidence[track] < need and track not in self.alerts:
+            return
         if elsewhere and target is not None:
             self._raise(track, el, target.endpoint_id, target.name, start=el - silent)
         else:

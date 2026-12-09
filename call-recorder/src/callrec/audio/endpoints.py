@@ -84,6 +84,7 @@ class CoreAudio:
         self._enum: Any = AudioUtilities.GetDeviceEnumerator()
         self._devices: dict[str, Any] = {}
         self._managers: dict[str, Any] = {}
+        self.skipped: dict[int, int] = {}  # flow -> devices the last list_endpoints() could not read
 
     # -- endpoints -----------------------------------------------------------
     def _device(self, endpoint_id: str) -> Any:
@@ -128,6 +129,7 @@ class CoreAudio:
         API_COUNTER.add("EnumAudioEndpoints")
         out: list[EndpointInfo] = []
         coll = self._enum.EnumAudioEndpoints(flow, state_mask)
+        self.skipped[flow] = 0
         for i in range(int(coll.GetCount())):
             try:
                 dev = coll.Item(i)
@@ -136,6 +138,7 @@ class CoreAudio:
                 out.append(EndpointInfo(eid, self._name_of(dev), int(dev.GetState()), flow))
             except Exception as exc:  # a device vanishing while listed
                 log.debug("Endpunkt %s nicht lesbar: %s", i, exc)
+                self.skipped[flow] += 1
         return out
 
     # -- sessions ------------------------------------------------------------
@@ -244,9 +247,13 @@ def read_topology(api: Any, process_names: Iterable[str], family: dict[int, str]
     for flow in (E_CAPTURE, E_RENDER):
         try:
             topo.endpoints[flow] = [Endpoint(e.id, e.name, flow) for e in api.list_endpoints(flow)]
+            if (getattr(api, "skipped", None) or {}).get(flow):  # a device could not be read: list incomplete
+                topo.unlisted.add(flow)
+                topo.complete = False
         except Exception as exc:
             log.debug("Endpunkte (flow=%s) nicht lesbar: %s", flow, exc)
             topo.endpoints[flow] = []
+            topo.unlisted.add(flow)
             topo.complete = False
         try:
             topo.defaults[flow] = api.default_id(flow, E_COMMUNICATIONS) or ""
@@ -260,6 +267,7 @@ def read_topology(api: Any, process_names: Iterable[str], family: dict[int, str]
             except Exception as exc:  # a device vanishing (Bluetooth): incomplete, never "gone"
                 log.debug("Sitzungen von %s nicht lesbar: %s", ep.name, exc)
                 topo.complete = False
+                topo.unreadable.add(ep.id)
                 with contextlib.suppress(Exception):
                     api.forget(ep.id)
                 continue

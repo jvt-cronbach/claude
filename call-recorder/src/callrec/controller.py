@@ -282,7 +282,11 @@ class Controller:
                 return False, "keine laufende Aufnahme"
         kind = "mic" if track == "mic" else "loopback"
         find = getattr(backend, "find_device", None)
-        dev = find(track, name, endpoint_id) if callable(find) else None
+        try:
+            dev = find(track, name, endpoint_id) if callable(find) else None
+        except Exception as exc:  # e.g. the backend was closed by a re-initialisation that failed
+            log.warning("Gerät %s in der PortAudio-Liste nicht ermittelbar: %s", name, exc)
+            dev = None
         if dev is not None:
             try:
                 recorder.replace_stream(track, replace(dev, kind=kind))
@@ -308,9 +312,20 @@ class Controller:
         except Exception as exc:
             log.exception("PortAudio ließ sich nicht neu initialisieren")
             self.ui.notify("Problem bei der Aufnahme", f"Audiogeräte nicht verfügbar: {exc}")
+            recorder.reopen(backend, {})  # no stream now: the guard tries again, the device-lost stop counts
             return False, str(exc)
         with self._lock:
-            self.backend = new_backend
+            # the recording may have been stopped meanwhile from another thread (Windows session end):
+            # then the new initialisation must not outlive it
+            still = self.recorder is recorder
+            if still:
+                self.backend = new_backend
+        if not still:
+            try:
+                new_backend.close()
+            except Exception:
+                log.exception("Audio-Backend ließ sich nicht schließen")
+            return False, "keine laufende Aufnahme"
         find = getattr(new_backend, "find_device", None)
         want: dict[str, Any] = {}
         for t in ("mic", "remote"):

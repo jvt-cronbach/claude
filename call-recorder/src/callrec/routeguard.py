@@ -137,6 +137,7 @@ class RouteRunner:
                 self._last_probe = float("-inf")
                 self._notified = set()
         topo = None
+        failed = False
         if self.probe is not None and now - self._last_probe >= self.probe_interval_s:
             self._last_probe = now
             self._probe_used = True
@@ -145,6 +146,7 @@ class RouteRunner:
             except Exception:
                 log.debug("Gerätewahl: Abfrage fehlgeschlagen", exc_info=True)
                 topo = None
+            failed = topo is None
         elif self.probe is not None:
             return []  # the guard decides on fresh topologies only (silence alone is checked with them)
         rec = getattr(c, "recorder", None)
@@ -152,7 +154,8 @@ class RouteRunner:
         talk = rec.talk_seconds("mic", CONVERSATION_WINDOW_S) if rec is not None and hasattr(rec, "talk_seconds") else 0.0
         dead = rec.dead_durations() if rec is not None and hasattr(rec, "dead_durations") else {}
         elapsed = c.elapsed()
-        obs = Observation(elapsed_s=elapsed, silent_s=dict(sil), mic_talk_s=talk, dead_s=dead, topology=topo)
+        obs = Observation(elapsed_s=elapsed, silent_s=dict(sil), mic_talk_s=talk, dead_s=dead, topology=topo,
+                          probe_failed=failed)
         with self._lock:
             guard = self._guard
             if guard is None or session != self._session:
@@ -179,8 +182,12 @@ class RouteRunner:
 
     # -- UI thread -------------------------------------------------------------------------------
     def _do_switch(self, session: int, sw: Switch) -> None:
-        ok, msg = self.controller.switch_device(sw.track, sw.endpoint_id, sw.name, session=session, reason=sw.reason,
-                                                by=sw.by)
+        try:
+            ok, msg = self.controller.switch_device(sw.track, sw.endpoint_id, sw.name, session=session,
+                                                    reason=sw.reason, by=sw.by)
+        except Exception as exc:  # never leave the guard waiting for a switch that will not report back
+            log.exception("Gerätewahl: Umschalten fehlgeschlagen")
+            ok, msg = False, str(exc) or type(exc).__name__
         with self._lock:
             guard = self._guard
             if guard is None or session != self._session:

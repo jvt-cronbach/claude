@@ -740,15 +740,23 @@ Teams läuft nicht, Abfrage fehlgeschlagen) gilt wie bis 0.4.2 das Windows-Stand
 **Während der Aufnahme** prüft CallRecorder alle 2 s (nur lesend, ohne ein Gerät zu öffnen), wo Teams
 aufnimmt und ausgibt. Sieht es Teams zweimal hintereinander auf einem anderen Gerät – z. B. weil das
 Headset nach dem Beitreten verbunden wurde oder sein Akku leer ist –, schaltet es die betroffene Spur um.
-Ein erst nach dem Start verbundenes Gerät kennt die Audiobibliothek noch nicht; dann werden beide Spuren
+Wechselt Teams nur eine Richtung (z. B. nur den Lautsprecher) und läuft die andere weiter über dasselbe
+Gerät wie die aufgenommene Spur, wartet es etwa 10 s (ein kurzer Neustart eines Teams-Streams mit einem
+Klingelton oder einer Bildschirmfreigabe auf einem anderen Gerät sieht für ein, zwei Sekunden genauso aus).
+Eine Abfrage, die nur teilweise gelingt (ein Gerät verschwindet gerade), und ein Gerät, das kurz aus der
+Liste fällt, während sein Stream weiterläuft, lösen nie einen Wechsel aus. Ein erst nach dem Start verbundenes Gerät kennt die Audiobibliothek noch nicht; dann werden beide Spuren
 kurz angehalten und neu geöffnet (etwa eine Sekunde Lücke auf beiden Spuren). Lücken werden mit Stille
 gefüllt, beide Spuren bleiben deckungsgleich. Ein Klingelton auf dem „sekundären Klingelgerät“ vor dem
 Beitreten löst keinen Wechsel aus.
 
 **Warnung:** Ist die Gegenseite 25 s still (`audio.remote_silence_alert_s`), während Teams auf einem
-anderen Gerät Ton ausgibt oder am Mikrofon ein Gespräch läuft, erscheint im roten Aufnahmebalken, im
+anderen Gerät ausgibt (oder dort Ton erzeugt, während es auf dem aufgenommenen nichts ausgibt), Teams'
+Sitzung auf dem aufgenommenen Gerät Ton zeigt, der dort nicht ankommt, oder am Mikrofon ein Gespräch läuft,
+ohne dass Teams auf dem aufgenommenen Gerät ausgibt, erscheint im roten Aufnahmebalken, im
 Hauptfenster und als Benachrichtigung **„Gegenseite wird nicht aufgenommen – Ton läuft über …“** mit
-**„Umschalten“**. Die Warnung bleibt stehen, bis wieder Ton ankommt. Dasselbe gilt für das Mikrofon.
+**„Umschalten“**. Gibt Teams auf dem aufgenommenen Gerät aus, ist eine stille Gegenseite einfach still
+(eigener Vortrag, Warteschleife, Wartebereich) – keine Warnung. Jeder Hinweis muss in zwei Abfragen
+hintereinander bestehen. Die Warnung bleibt stehen, bis wieder Ton ankommt. Dasselbe gilt für das Mikrofon.
 Ein in den Einstellungen **fest gewähltes** Gerät wird nie automatisch gewechselt; nutzt Teams ein anderes,
 warnen Startfrage und Aufnahmebalken („Teams gibt über … aus, eingestellt ist …“).
 

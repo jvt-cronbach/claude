@@ -32,7 +32,6 @@ from callrec.consent import ConsentRecord, require_consent
 log = logging.getLogger(__name__)
 
 MIC_PART = "mic.part.wav"
-DEAD_UNKNOWN_S = 3600.0  # a track without any stream (switch failed): "dead" for the route guard
 REMOTE_PART = "remote.part.wav"
 
 
@@ -122,16 +121,20 @@ class TrackWriter:
         # ``loud_level`` (every chunk is checked on the writer thread, not just a sample)
         self.loud_level = loud_level
         self.last_loud_t: float | None = None
-        self._queue: queue.Queue[tuple[bytes, float, DeviceSpec | None] | None] = queue.Queue()
+        self._queue: queue.Queue[tuple[bytes, float, DeviceSpec | None, object] | None] = queue.Queue()
         self._resampler: tuple[DeviceSpec, Any] | None = None  # (source, soxr.ResampleStream) of a source != track rate
+        # the stream the last chunk came from (DualTrackRecorder._feed: one token per opened stream). A new
+        # stream after a device switch is a discontinuity: its first chunk is placed exactly by its timestamp
+        # (any positive lag is filled, not only one above gap_threshold_s) and the resampler starts afresh.
+        self._segment: object | None = None
         self.loud_seconds: list[int] = []  # whole seconds since t0 with a loud chunk (last few minutes, ascending)
         self._thread = threading.Thread(target=self._run, name=f"writer-{device.kind}", daemon=True)
         self._lock = threading.Lock()
 
     # called from the audio thread: must be cheap
-    def on_data(self, data: bytes, t: float, source: DeviceSpec | None = None) -> None:
+    def on_data(self, data: bytes, t: float, source: DeviceSpec | None = None, segment: object = None) -> None:
         self.last_data_t = t
-        self._queue.put((data, t, source))
+        self._queue.put((data, t, source, segment))
 
     def start(self) -> None:
         self._thread.start()
@@ -158,11 +161,35 @@ class TrackWriter:
             self._resampler = (src, soxr.ResampleStream(src.sample_rate, self.device.sample_rate, 1, dtype="int16"))
         return np.asarray(self._resampler[1].resample_chunk(mono), dtype=np.int16)
 
-    def process_chunk(self, data: bytes, t: float, source: DeviceSpec | None = None) -> None:
+    def _flush_resampler(self) -> None:
+        """End of a resampled segment: write what soxr still holds (its filter delay), then forget it."""
+        rs, self._resampler = self._resampler, None
+        if rs is None:
+            return
+        try:
+            tail = np.asarray(rs[1].resample_chunk(np.zeros(0, dtype=np.int16), last=True), dtype=np.int16)
+        except Exception:  # noqa: BLE001 - a few ms of audio, never worth losing the track
+            log.debug("Resampler-Rest nicht lesbar", exc_info=True)
+            return
+        if tail.size:
+            with self._lock:
+                self.writer.write(tail)
+                self.stats.frames = self.writer.frames_written
+
+    def process_chunk(self, data: bytes, t: float, source: DeviceSpec | None = None, segment: object = None) -> None:
         src = source or self.device
+        resync = False
+        if segment is not self._segment:
+            if self._segment is not None:  # a new stream (device switch / reopen): a discontinuity
+                self._flush_resampler()
+                resync = True
+            self._segment = segment
         mono = downmix_int16(data, src.channels)
         if mono.size == 0:
             return
+        # the chunk's duration from the SOURCE (a resampler holds back its filter delay at first and gives it
+        # back at the flush: positions come from what the device delivered, not from what soxr returned)
+        dur = mono.size / src.sample_rate
         self.level = peak_level(mono)
         if self.level >= self.loud_level:
             self.last_loud_t = t
@@ -171,29 +198,39 @@ class TrackWriter:
                 self.loud_seconds.append(sec)
                 if len(self.loud_seconds) > 600:
                     del self.loud_seconds[:300]
-        if src is not self.device and src != self.device:
-            mono = self._convert(mono, src)
-        n = int(mono.size)
-        if n == 0:
-            return
+        converted = src is not self.device and src != self.device
         rate = self.device.sample_rate
+        expected_start = (t - self.t0) - dur
+        threshold = self.RESYNC_MIN_S if resync else self.gap_threshold_s
+        if converted and self._resampler is not None \
+                and expected_start - self.writer.seconds_written > threshold:
+            # a pause of the source (the loopback delivers nothing while nothing plays): what the resampler
+            # still holds belongs BEFORE the pause - written now, the resampler starts afresh after it
+            self._flush_resampler()
         with self._lock:
-            expected_start = (t - self.t0) - n / rate
             lag = expected_start - self.writer.seconds_written
-            if lag > self.gap_threshold_s:
+            if lag > threshold:  # placed by the timestamp, also when the resampler returns nothing yet
                 silence = int(round(lag * rate))
                 self.writer.write_silence(silence)
                 self.stats.inserted_silence_s += silence / rate
                 self.stats.gaps += 1
+        if converted:
+            mono = self._convert(mono, src)
+        if mono.size == 0:
+            return
+        with self._lock:
             self.writer.write(mono)
             self.stats.frames = self.writer.frames_written
             self.stats.chunks += 1
+
+    RESYNC_MIN_S = 0.002  # at a new stream: fill any lag above this (one 2048-frame buffer is 43 ms)
 
     def finish(self, total_seconds: float) -> TrackStats:
         """Drain the queue, pad to ``total_seconds`` and close the file."""
         self._queue.put(None)
         if self._thread.is_alive():
             self._thread.join(timeout=30)
+        self._flush_resampler()
         with self._lock:
             missing = int(round(total_seconds * self.device.sample_rate)) - self.writer.frames_written
             if missing > 0:
@@ -238,6 +275,10 @@ class DualTrackRecorder:
         self.consent: ConsentRecord | None = None
         self._warnings: list[str] = []
         self._dead_since: dict[str, float] = {}  # track -> clock() when its stream was first seen inactive
+        # track -> clock() since when it has no stream at all (a switch in progress or failed)
+        self._streamless_since: dict[str, float] = {}
+        self._suspended = False  # suspend() ... reopen(): a new PortAudio initialisation is in progress
+        self._stopped = False  # stop() began: never open a stream again (a switch racing with the stop)
         self._switch_lock = threading.Lock()
 
     @property
@@ -274,10 +315,24 @@ class DualTrackRecorder:
         log.info("Aufnahme gestartet: Mikrofon=%s, Loopback=%s", self.mic.name, self.loopback.name)
 
     def _feed(self, track: str, dev: DeviceSpec) -> DataCallback:
+        """The callback of ONE stream: its chunks carry the stream's own token, so the writer knows where a
+        new stream begins (placed by its timestamp, resampler restarted)."""
         w = self._writers[track]
-        if dev == w.device:
-            return w.on_data
-        return lambda data, t: w.on_data(data, t, dev)
+        segment = object()
+        src = None if dev == w.device else dev
+        return lambda data, t: w.on_data(data, t, src, segment)
+
+    def _gated_feed(self, track: str, dev: DeviceSpec) -> tuple[DataCallback, threading.Event]:
+        """Like :meth:`_feed`, but chunks are dropped until the returned event is set (the new stream runs
+        while the old one is still being stopped - never two sources writing into one track)."""
+        feed = self._feed(track, dev)
+        gate = threading.Event()
+
+        def cb(data: bytes, t: float) -> None:
+            if gate.is_set():
+                feed(data, t)
+
+        return cb, gate
 
     def device(self, track: str) -> DeviceSpec:
         return self.mic if track == "mic" else self.loopback
@@ -294,44 +349,54 @@ class DualTrackRecorder:
         The new stream is opened before the old one is stopped: if it cannot be opened, the old one
         keeps recording (the error is raised). The time between the old source's last and the new
         source's first chunk becomes silence in the WAV - both tracks stay aligned."""
-        if self.t0 is None:
-            raise RuntimeError("Keine Aufnahme aktiv")
         with self._switch_lock:
+            if self.t0 is None or self._stopped:
+                raise RuntimeError("Keine Aufnahme aktiv")
             be = backend or self.backend
-            new = be.open_stream(dev, self._feed(track, dev), self.frames_per_buffer)
+            feed, gate = self._gated_feed(track, dev)
+            new = be.open_stream(dev, feed, self.frames_per_buffer)
+            try:
+                new.start()
+            except Exception:  # the old stream was not touched: it keeps recording
+                with contextlib.suppress(Exception):
+                    new.stop()
+                raise
             old = self._streams.get(track)
             if old is not None:
                 try:
                     old.stop()
                 except Exception:
                     log.debug("Alter Stream (%s) ließ sich nicht anhalten", track, exc_info=True)
-            try:
-                new.start()
-            except Exception:
-                with contextlib.suppress(Exception):
-                    new.stop()
-                self._streams.pop(track, None)
-                raise
+            gate.set()
             self._streams[track] = new
             self._dead_since.pop(track, None)
+            self._streamless_since.pop(track, None)
             self._set_device(track, dev)
             log.info("Spur %s nimmt jetzt auf von: %s", track, dev.name)
 
     def suspend(self) -> None:
         """Stop every stream (before PortAudio is initialised anew for a device connected meanwhile)."""
         with self._switch_lock:
+            now = self.clock()
             for track, s in list(self._streams.items()):
                 try:
                     s.stop()
                 except Exception:
                     log.debug("Stream (%s) ließ sich nicht anhalten", track, exc_info=True)
             self._streams = {}
+            for track in ("mic", "remote"):
+                self._streamless_since.setdefault(track, now)
+            self._dead_since.clear()
+            self._suspended = True
 
     def reopen(self, backend: CaptureBackend, devices: dict[str, DeviceSpec | None]) -> dict[str, str]:
         """After :meth:`suspend` and a new PortAudio initialisation: open ``devices`` (track -> device;
         None = keep that track silent). Returns {track: error} for streams that could not be opened."""
         errors: dict[str, str] = {}
         with self._switch_lock:
+            self._suspended = False
+            if self.t0 is None or self._stopped:  # stopped meanwhile (app quit, session end): open nothing
+                return {track: "Aufnahme beendet" for track in devices}
             self.backend = backend
             for track, dev in devices.items():
                 if dev is None:
@@ -346,6 +411,7 @@ class DualTrackRecorder:
                     continue
                 self._streams[track] = s
                 self._dead_since.pop(track, None)
+                self._streamless_since.pop(track, None)
                 self._set_device(track, dev)
         return errors
 
@@ -363,9 +429,12 @@ class DualTrackRecorder:
         out = {"mic": 0.0, "remote": 0.0}
         for track, since in list(self._dead_since.items()):
             out[track] = max(0.0, now - since)
+        if self.t0 is None or self._suspended:  # a new initialisation is running: not dead, just switching
+            return out
+        streams = self._streams
         for track in ("mic", "remote"):
-            if self.t0 is not None and track not in self._streams:
-                out[track] = max(out[track], DEAD_UNKNOWN_S)
+            if track not in streams:
+                out[track] = max(out[track], now - self._streamless_since.get(track, now))
         return out
 
     LEVEL_HOLD_S = 0.5
@@ -402,9 +471,18 @@ class DualTrackRecorder:
     def all_streams_dead_s(self) -> float:
         """Seconds since NO stream delivers anymore (0 = at least one is alive). Updated by
         :meth:`health_warnings`."""
-        if not self._streams or any(t not in self._dead_since for t in self._streams):
+        if self.t0 is None:
             return 0.0
-        return max(0.0, self.clock() - max(self._dead_since.values()))
+        streams = self._streams
+        since: list[float] = []
+        for track in ("mic", "remote"):
+            if track in streams:
+                if track not in self._dead_since:
+                    return 0.0
+                since.append(self._dead_since[track])
+            else:  # no stream at all (a switch failed): dead, too
+                since.append(self._streamless_since.get(track, self.clock()))
+        return max(0.0, self.clock() - max(since))
 
     def health_warnings(self) -> list[str]:
         """Called periodically while recording; reports dead streams, stalled mic, write errors.
@@ -449,6 +527,7 @@ class DualTrackRecorder:
         if self.t0 is None:
             raise RuntimeError("Keine Aufnahme aktiv")
         with self._switch_lock:
+            self._stopped = True
             for s in self._streams.values():
                 try:
                     s.stop()

@@ -258,8 +258,12 @@ def test_guard_render_switch_mid_call_user_changes_teams_speaker():
     w.sessions = []
     w.teams(E_CAPTURE, SHOKZ, True)
     w.teams(E_RENDER, HPUSB, True)  # Teams › Geräte › Lautsprecher: HP USB
-    g.update(obs(30, w.topology(), remote_silent=2))
-    sw = g.update(obs(32, w.topology(), remote_silent=4))
+    # the mic stays on the headset (same device as the recorded output): a deliberate change of Teams'
+    # speaker is followed after about 10 s, not after 4 s (0.4.3 review: a Teams stream restart with a
+    # ringtone/screen share elsewhere looks the same for a second or two)
+    for t in (30, 32, 34, 36):
+        assert g.update(obs(t, w.topology(), remote_silent=t - 28)) == []
+    sw = g.update(obs(38, w.topology(), remote_silent=10))
     assert [(s.track, s.name) for s in sw] == [("remote", HPUSB)]
 
 
@@ -279,8 +283,10 @@ def test_guard_silent_remote_with_a_conversation_on_the_mic_warns_without_sessio
     g = guard_for((cid(SHOKZ), SHOKZ), (rid(SPK), SPK))
     assert g.update(obs(20, None, remote_silent=20, talk=12)) == [] and g.alerts == {}
     g.update(obs(30, None, remote_silent=30, talk=12))
+    assert g.alerts == {}  # one round of evidence is not enough (0.4.3 review: two in a row)
+    g.update(obs(31, None, remote_silent=31, talk=12))
     al = g.alerts["remote"]
-    assert al.headline == "Gegenseite seit 30 s still – wird sie aufgenommen?" and not al.can_switch
+    assert al.headline == "Gegenseite seit 31 s still – wird sie aufgenommen?" and not al.can_switch
     g.update(obs(40, None, remote_silent=0.5, talk=12))  # remote audible again
     assert g.alerts == {} and g.info()["missing"]["remote"][0]["from_s"] == 0.0
     acts = [e["action"] for e in g.events]
@@ -302,7 +308,10 @@ def test_guard_mic_silent_while_teams_captures_elsewhere():
     w.teams(E_CAPTURE, WEBCAM, True)
     w.teams(E_RENDER, SHOKZ, True)
     g = guard_for((cid(SHOKZ), SHOKZ), (rid(SHOKZ), SHOKZ), auto=False)
-    g.update(obs(26, w.topology(), mic_silent=26))
+    for t in (26, 28, 30, 32):  # Teams still renders on the headset: about 10 s before the warning
+        g.update(obs(t, w.topology(), mic_silent=t))
+        assert "mic" not in g.alerts
+    g.update(obs(34, w.topology(), mic_silent=34))
     assert g.alerts["mic"].headline == f"Mikrofon wird nicht aufgenommen – Teams nimmt über {WEBCAM} auf"
 
 
@@ -311,12 +320,13 @@ def test_guard_failed_switch_backs_off_and_warns():
     w.teams(E_CAPTURE, SHOKZ, True)
     w.teams(E_RENDER, HPUSB, True)
     g = guard_for((cid(SHOKZ), SHOKZ), (rid(SHOKZ), SHOKZ))
-    g.update(obs(2, w.topology()))
-    (sw,) = g.update(obs(4, w.topology()))
-    g.switched(sw, False, 5.0, "Gerät belegt")
-    assert g.update(obs(6, w.topology())) == []  # backoff
+    for t in (2, 4, 6, 8):
+        g.update(obs(t, w.topology()))
+    (sw,) = g.update(obs(10, w.topology()))
+    g.switched(sw, False, 11.0, "Gerät belegt")
+    assert g.update(obs(12, w.topology())) == []  # backoff
     assert "remote" in g.alerts and g.alerts["remote"].can_switch
-    assert g.update(obs(26, w.topology(), remote_silent=21))[0].name == HPUSB  # tried again later
+    assert g.update(obs(32, w.topology(), remote_silent=21))[0].name == HPUSB  # tried again later
 
 
 # ---------------------------------------------------------------------------
@@ -758,7 +768,7 @@ def test_route_runner_notifies_once_and_beeps_only_when_asked():
     for t in (10.0, 26.0, 28.0, 30.0):
         ctl.t = t
         runner.step()
-    assert len(notes) == 1 and notes[0][0] == "Achtung: Gegenseite seit 26 s still" and beeps == [1] and att == [1]
+    assert len(notes) == 1 and notes[0][0] == "Achtung: Gegenseite seit 28 s still" and beeps == [1] and att == [1]
     view = runner.view()
     assert view["line"] == f"Mikrofon: {SHOKZ} · Gegenseite: {SPK}" and view["alert"]["can_switch"] is False
     ctl.is_recording = False
