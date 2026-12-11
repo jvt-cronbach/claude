@@ -407,7 +407,8 @@ class SettingsDialog:
 
         rows = [
             ("Tempo und Genauigkeit (schnell, ausgewogen, genau, eigene):", "profile", list(PROFILE_CHOICES)),
-            ("Erkennung (whisper = Standard, nano = Versuch Transcribe 2 Nano):", "engine", ["whisper", "nano"]),
+            ("Erkennung (whisper = Standard, nano = Versuch Transcribe 2 Nano; ohne Glossar/Zusatzkontext):", "engine",
+             ["whisper", "nano"]),
             ("Whisper-Modell:", "model", WHISPER_MODELS),
             ("Sprache (auto = je Aufnahme erkennen; de/en = erzwingen):", "language", ["auto", "de", "en"]),
             ("Rechenwerk:", "device", ["auto", "cuda", "cpu"]),
@@ -537,7 +538,15 @@ class SettingsDialog:
         def report(d: dict[str, Any]) -> None:
             self._q.put(lambda: self._nano_progress(d))
 
-        self.nano_exp = NanoExperiment(lambda: self.cfg, report)
+        def removed() -> None:  # config.toml went back to Whisper: this open dialog must not save "nano" again
+            def apply() -> None:
+                self.cfg.transcription.engine = "whisper"
+                var = self.vars.get(("transcription", "engine"))
+                if var is not None:
+                    var.set("whisper")
+            self._q.put(apply)
+
+        self.nano_exp = NanoExperiment(lambda: self.cfg, report, on_removed=removed)
         self._nano_show()
 
     def _nano_show(self, extra: str = "") -> None:

@@ -355,7 +355,8 @@ class WorkerThrottle:
     def __init__(self, mode: Callable[[], str], *, lanes: int = 1, busy_lanes: int = 1, kind: str = "lanes",
                  unload_after_s: float = 0.0, set_eff: Callable[[int, bool], bool] = set_efficiency,
                  clock: Callable[[], float] = time.monotonic, report: Callable[[Throttle], None] = lambda t: None,
-                 current_fn: Callable[[str], Throttle] | None = None, lane_threads: int = 0) -> None:
+                 current_fn: Callable[[str], Throttle] | None = None, lane_threads: int = 0,
+                 whole_engine: bool = False, restart_when_full_s: float = 0.0) -> None:
         self.mode = mode
         self.lanes = lanes
         self.busy_lanes = busy_lanes
@@ -374,21 +375,37 @@ class WorkerThrottle:
         # 0.5: threads of the lane that keeps working in the gentle mode (0 = unknown: no duty cycle)
         self.lane_threads = lane_threads
         self._duty_since: float | None = None
+        # 0.5 review: the one lane IS the whole engine (Transcribe 2 Nano: one PyTorch model with all threads) -
+        # "reduce" (one lane) would otherwise be full power during a call
+        self.whole_engine = whole_engine
+        # 0.5 review: a worker started in the gentle mode (1 lane x GENTLE_THREADS) keeps those threads for good -
+        # once the processing has been at full power this long it is ended and continues from its checkpoint with
+        # all threads (``restarted`` = True; the caller starts it again at once)
+        self.restart_when_full_s = restart_when_full_s
+        self.restarted = False
+        self._full_since: float | None = None
 
-    def duty(self) -> float:
-        """Share of the time the worker computes in the gentle mode (1 = always)."""
+    def duty(self, t: Throttle | None = None) -> float:
+        """Share of the time the worker computes (1 = always): in the gentle mode GENTLE_THREADS of its lane's
+        threads; in the "reduce" mode half of the time when its one lane is the whole engine (Nano, or one Whisper lane
+        kept working during a call by the retention rule) - one lane of several otherwise."""
+        if t is not None and t.action == REDUCE:
+            single = self.kind == "lanes" and self.lanes <= 1 and self.lane_threads > GENTLE_THREADS
+            return 0.5 if single and (self.whole_engine or bool(t.backlog)) else 1.0
+        if t is not None and t.action != GENTLE:
+            return 1.0
         if self.lane_threads <= GENTLE_THREADS:
             return 1.0
         return GENTLE_THREADS / float(self.lane_threads)
 
     def _duty_on(self, t: Throttle) -> bool:
-        if t.action != GENTLE or self.duty() >= 1.0:
+        if t.action not in (GENTLE, REDUCE) or self.duty(t) >= 1.0:
             self._duty_since = None
             return True
         now = self.clock()
         if self._duty_since is None:
             self._duty_since = now
-        return (now - self._duty_since) % DUTY_PERIOD_S < DUTY_PERIOD_S * self.duty()
+        return (now - self._duty_since) % DUTY_PERIOD_S < DUTY_PERIOD_S * self.duty(t)
 
     def wanted(self, t: Throttle) -> str:
         on = self._duty_on(t)
@@ -425,6 +442,17 @@ class WorkerThrottle:
             self.set_eff(pid, eff)
             self.efficient = eff
         now = self.clock()
+        if self.restart_when_full_s > 0:
+            if t.action != FULL:
+                self._full_since = None
+            elif self._full_since is None:
+                self._full_since = now
+            elif now - self._full_since >= self.restart_when_full_s:
+                log.info("Arbeitsprozess %s lief im Sparmodus an (wenige Threads) - wird beendet und macht mit allen "
+                         "Threads an derselben Stelle weiter", pid)
+                self.restarted = True
+                terminate()
+                return False
         if t.paused:
             if self.paused_since is None:
                 self.paused_since = now

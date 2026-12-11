@@ -18,6 +18,19 @@ ACTIONS = ("install", "selftest", "remove", "compare")
 ACTION_TEXT = {"install": "Einrichtung", "selftest": "Selbsttest", "remove": "Entfernen", "compare": "Vergleich"}
 
 
+def busy_reason() -> str:
+    """Why no step of the experiment may start now ("" = fine) - for EVERY action and both settings UIs: a recording
+    or a Teams call runs (the self-test and the comparison load the CPU fully and need ~2 GB more memory; a pip
+    install unpacks ~600 MB), or a transcription/measurement runs (the venv and the memory are shared)."""
+    from callrec.asr import nano
+    from callrec.speakers.threads import busy_reason as call_reason
+
+    why = call_reason()
+    if why:
+        return f"{why} – bitte danach."
+    return nano.busy_reason()
+
+
 class NanoExperiment:
     def __init__(self, cfg: Callable[[], Any], report: Callable[[dict[str, Any]], None],
                  on_removed: Callable[[], None] = lambda: None, busy: Callable[[], str] = lambda: "") -> None:
@@ -58,11 +71,7 @@ class NanoExperiment:
         with self._lock:
             if self.running:
                 return {"error": f"{ACTION_TEXT[self.running]} läuft bereits."}
-            why = self.busy()
-            if not why and action in ("remove", "compare"):
-                from callrec.asr import nano
-
-                why = nano.busy_reason()
+            why = self.busy() or busy_reason()
             if why:
                 return {"error": why}
             self.running = action

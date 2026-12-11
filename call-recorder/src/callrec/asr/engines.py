@@ -28,8 +28,8 @@ ENGINES = (WHISPER, NANO)
 LABELS = {WHISPER: "Whisper (Standard)", NANO: "Transcribe 2 Nano (Versuch)"}
 SHORT_LABELS = {WHISPER: "Whisper", NANO: "Transcribe 2 Nano"}
 ENGINE_HELP = {WHISPER: "faster-whisper, wie bisher.",
-               NANO: "Versuch: neue Transkript-Version mit Cohere Transcribe 2 Nano; die bisherige bleibt. Versagt "
-                     "Nano, übernimmt Whisper."}
+               NANO: "Versuch: neue Transkript-Version mit Cohere Transcribe 2 Nano; die bisherige bleibt. Glossar "
+                     "und Zusatzkontext wirken hier nicht (die Korrekturliste schon). Versagt Nano, übernimmt Whisper."}
 # plausibility of a finished track (see check_track): normal conversational speech has 100-180 words per
 # minute of VAD speech; far fewer means the engine lost most of it (wrong language token, broken alignment)
 MIN_WORDS_PER_SPEECH_MIN = 25.0

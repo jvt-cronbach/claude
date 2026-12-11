@@ -86,6 +86,12 @@ class Housekeeping:
 
     def start_orphan_check(self) -> None:
         def work() -> None:
+            try:  # 0.5 review: words of an engine comparison the app could not delete (killed) - never kept
+                from callrec.asr.benchmark import cleanup_engine_words
+
+                cleanup_engine_words()
+            except Exception:
+                log.debug("Vergleichsdateien nicht aufgeräumt", exc_info=True)
             try:
                 found = children.reap_orphans()
             except Exception:

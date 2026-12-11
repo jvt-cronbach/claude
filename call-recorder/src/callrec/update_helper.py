@@ -153,7 +153,8 @@ class Helper:
         if self.p.get("with_nano") and Path(root, "requirements-nano.txt").exists():
             # the Transcribe 2 Nano experiment (0.5): its pins follow the release; the app asks for a new
             # self-test before it uses the engine again (callrec.asr.nano.status)
-            self.run([py, "-m", "pip", "install", "-r", "requirements-nano.txt", "-c", "constraints-win.txt"], cwd=root)
+            self.run([py, "-m", "pip", "install", "--require-hashes", "-r", "requirements-nano.txt", "-c",
+                      "constraints-win.txt"], cwd=root)
         self.run([py, "-m", "pip", "install", "--no-deps", "-e", "."], cwd=root)
 
     def post_install(self) -> None:

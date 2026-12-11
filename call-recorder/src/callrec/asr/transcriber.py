@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -115,6 +116,7 @@ class WorkerOutput:
         self.stage = ""  # last STAGE reported by the worker ("download" = failed while downloading)
         self.download = DownloadDisplay()
         self.engine_failed = ""  # 0.5: ENGINEFAILED <reason> of the session worker
+        self.last_line_at = time.monotonic()  # 0.5: the Nano stall watchdog (any output = alive)
 
     def _report(self, frac: float, msg: str = "") -> None:
         try:
@@ -124,6 +126,7 @@ class WorkerOutput:
                 self.progress(frac)
 
     def feed(self, line: str) -> None:
+        self.last_line_at = time.monotonic()
         parts = line.strip().split()
         if not parts:
             return
@@ -211,6 +214,38 @@ def run_child(cmd: list[str], log_path: Path, feed: Callable[[str], None],
                     pass
             if watcher is not None:
                 watcher.join(timeout=5)
+
+
+GENTLE_RESTART_S = 180.0  # full power this long: a worker started with the gentle plan is restarted (0.5 review)
+GENTLE_RESTARTS_MAX = 3  # per transcription (back-to-back calls must not make it restart over and over)
+NANO_STALL_S = 15 * 60.0  # Nano worker silent this long while allowed to compute = hung (0.5)
+
+
+def nano_stall_watch(proc: Any, ctl: Any, output: WorkerOutput, stall_s: float | None = None,
+                     poll_s: float = 5.0, clock: Callable[[], float] = time.monotonic,
+                     sleep: Callable[[float], None] = time.sleep) -> bool:
+    """Kill a Nano session worker that printed nothing for ``stall_s`` seconds of time in which it was allowed to
+    compute (paused / duty-cycled off time does not count). The worker prints progress after every batch of rows
+    (at most ~60 s of audio) and a stage before loading. Returns True if it killed the worker."""
+    limit = NANO_STALL_S if stall_s is None else stall_s
+    quiet = 0.0
+    seen = output.last_line_at
+    last = clock()
+    while proc.poll() is None:
+        sleep(poll_s)
+        now = clock()
+        dt, last = now - last, now
+        if output.last_line_at != seen:
+            seen, quiet = output.last_line_at, 0.0
+        elif getattr(ctl, "sent", None) != "LANES 0":
+            quiet += dt
+        if quiet >= limit:
+            output.engine_failed = f"keine Rückmeldung seit {limit / 60:.0f} min – Arbeitsprozess beendet"
+            log.warning("Transcribe 2 Nano: %s", output.engine_failed)
+            with contextlib.suppress(Exception):
+                proc.kill()
+            return True
+    return False
 
 
 class WhisperSubprocessTranscriber:
@@ -442,7 +477,7 @@ class WhisperSubprocessTranscriber:
             # PyTorch never compute in one process (each brings Intel OpenMP); the engine gets it forced
             language = {"mode": "forced", "decision": self._decide_for_engine(tracks, language, work_dir, progress)}
         for device in (["cpu"] if other else self.devices_to_try()):
-            unloads = 0
+            unloads = restarts = 0
             while True:
                 for p in (res_path, *outs.values()):
                     if p.exists():
@@ -450,9 +485,13 @@ class WhisperSubprocessTranscriber:
                 t_now = throttle_fn(during_call)
                 plan = self.thread_plan(device, reserve_threads, gentle=t_now.action == th.GENTLE)
                 lanes = 1 if other else plan.lanes
+                # a worker started in the gentle mode has 1 lane x GENTLE_THREADS for good: after some minutes at
+                # full power it continues from its checkpoint with all threads (0.5 review, see WorkerThrottle)
+                restart_s = GENTLE_RESTART_S if plan.source == "Sparmodus" and restarts < GENTLE_RESTARTS_MAX else 0.0
                 ctl = th.WorkerThrottle(lambda: during_call, lanes=lanes, busy_lanes=plan.busy_lanes,
                                         unload_after_s=unload_after_s, current_fn=throttle_fn,
-                                        lane_threads=plan.total if other else plan.threads)
+                                        lane_threads=plan.total if other else plan.threads, whole_engine=other,
+                                        restart_when_full_s=restart_s)
                 first = int(ctl.initial().split()[1])
                 job = self.session_job(device, tracks, outs, language, initial_prompt, hotwords, profile, plan, first,
                                        engine)
@@ -460,7 +499,7 @@ class WhisperSubprocessTranscriber:
                 job_path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
                 cmd = self.command_prefix + ["--session", str(job_path), "--out", str(res_path)]
                 log.info("Starte Transkription (%s, Modell %s, %s, Profil %s)%s", device, job["model"], plan.describe(),
-                         job["decoding"]["profile"], " - Fortsetzung" if unloads else "")
+                         job["decoding"]["profile"], " - Fortsetzung" if unloads or restarts else "")
                 output = WorkerOutput(progress)
                 ctl.sent = f"LANES {first}"
 
@@ -472,12 +511,18 @@ class WhisperSubprocessTranscriber:
                 if t_now.paused:
                     report(t_now)
                 started = time.monotonic()
-                def control(proc: Any, ctl: Any = ctl) -> None:
+                def control(proc: Any, ctl: Any = ctl, output: WorkerOutput = output) -> None:
+                    if other:  # 0.5: a hung Nano worker (deadlock, endless generate) ends in a fallback to Whisper
+                        threading.Thread(target=nano_stall_watch, args=(proc, ctl, output), name="nano-watch",
+                                         daemon=True).start()
                     ctl.run(proc, CONTROL_POLL_S)
 
                 rc = self._run(cmd, progress, log_path, output, control=control)
                 if _CANCEL.is_set():
                     raise TranscriptionCancelled("Transkription abgebrochen.")
+                if ctl.restarted:  # started with the gentle plan, now full power: again with all threads
+                    restarts += 1
+                    continue
                 if ctl.unloaded:  # ended during a long pause: continue after the call from the checkpoint
                     unloads += 1
                     def freed(t: Any, output: WorkerOutput = output) -> None:
@@ -497,6 +542,8 @@ class WhisperSubprocessTranscriber:
                          "threads": plan.to_dict(), "tracks": dict(res.get("tracks") or {}),
                          "decoding": dict(res.get("decoding") or {}), "pieces": res.get("pieces"),
                          "engine": dict(res.get("engine") or {"engine": "whisper"})}
+                if restarts:
+                    stats["restarted_after_gentle"] = restarts
                 if unloads:
                     stats["unloaded_during_call"] = unloads
                     stats["resumed_pieces"] = res.get("resumed_pieces")

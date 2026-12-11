@@ -163,8 +163,10 @@ def load(model_dir: str, threads: int) -> tuple[Any, Any]:
     except RuntimeError:  # only possible before the first parallel work; harmless
         pass
     try:
-        processor = AutoProcessor.from_pretrained(model_dir, local_files_only=True)
-        model = AutoModelForSpeechSeq2Seq.from_pretrained(model_dir, dtype=torch.float32, local_files_only=True)
+        # never code from the model folder (trust_remote_code), only the safetensors weights (no pickle)
+        processor = AutoProcessor.from_pretrained(model_dir, local_files_only=True, trust_remote_code=False)
+        model = AutoModelForSpeechSeq2Seq.from_pretrained(model_dir, dtype=torch.float32, local_files_only=True,
+                                                          trust_remote_code=False, use_safetensors=True)
         model.eval()
     except Exception as exc:  # noqa: BLE001
         raise EngineFailed(f"Modell nicht ladbar ({exc.__class__.__name__}: {exc})") from exc
@@ -252,8 +254,10 @@ class NanoEngine:
                 words, missing = timed_words(row, s / SR, (e - s) / SR)
                 unaligned += missing
                 segments.extend(words_to_segments(words))
+            # progress after every batch: the parent's stall watchdog sees a live worker (a piece is up to 10 min)
+            on_segment(min(1.0, batch[-1][1] / max(1, len(audio))))
         self.unaligned[piece.track] = self.unaligned.get(piece.track, 0) + unaligned
-        return restore_segments(iter(segments), piece, on_segment)
+        return restore_segments(iter(segments), piece)  # progress was reported per batch above
 
 
 # -- self-test (worker ``--nano-selftest``) ------------------------------------------------------------

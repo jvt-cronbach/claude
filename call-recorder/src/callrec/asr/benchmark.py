@@ -846,6 +846,52 @@ def difference_lines(cmp: dict[str, Any], limit: int = 15) -> list[str]:
     return out
 
 
+class CallWatch:
+    """Ends the running engine comparison worker as soon as a recording or a Teams call starts (0.5 review)."""
+
+    def __init__(self, poll_s: float = 2.0, reason: Callable[[], str] | None = None) -> None:
+        import threading
+
+        from callrec.speakers.threads import busy_reason as call_reason
+
+        self.why = ""
+        self._reason = reason or call_reason
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, args=(poll_s,), name="compare-call-watch", daemon=True)
+        self._thread.start()
+
+    def _run(self, poll_s: float) -> None:
+        from callrec.asr.transcriber import _ACTIVE, _ACTIVE_LOCK
+
+        while not self._stop.wait(poll_s):
+            why = self._reason()
+            if not why:
+                continue
+            self.why = why
+            with _ACTIVE_LOCK:
+                procs = [p for p in _ACTIVE if "--benchmark-engines" in list(getattr(p, "args", None) or [])]
+            for p in procs:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+            if procs:
+                log.info("Vergleich Whisper/Nano beendet: %s", why)
+                return
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+def cleanup_engine_words() -> None:
+    """Words of a comparison that was ended hard (app killed between writing and reading them): never kept."""
+    for engine in ("whisper", "nano"):
+        try:
+            engines_file().with_name(f"engine_words_{engine}.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def run_engine_comparison(cfg: Any, folders: list[Path] | None = None, seconds: float = ENGINE_SECONDS,
                           progress: Callable[[float, str], None] = lambda f, m: None, transcriber: Any = None,
                           runner: Callable[[list[str], Callable[[str], None]], int] | None = None,
@@ -858,6 +904,7 @@ def run_engine_comparison(cfg: Any, folders: list[Path] | None = None, seconds: 
     from callrec.power import power_state
     from callrec.speakers.threads import asr_threads, physical_cores
 
+    cleanup_engine_words()
     st = nano.status()
     if not st.ready:
         raise RuntimeError(f"Transcribe 2 Nano ist nicht nutzbar: {st.text}")
@@ -914,16 +961,26 @@ def run_engine_comparison(cfg: Any, folders: list[Path] | None = None, seconds: 
             out_path.unlink(missing_ok=True)  # the words: read once, never kept on disk
 
     started = time.monotonic()
-    progress(-1.0, "Whisper: Ausschnitte wählen und Sprache erkennen")
-    wres = run("whisper", {"model": tr.plan().model_for("cpu"), "download_root": str(tr.download_root),
-                           "lanes": plan.lanes, "threads": plan.threads, "decoding": dec.to_dict()})
-    excerpts = [{k: v for k, v in e.items() if k != "chunks"} for e in wres.get("excerpts") or []]
-    langs = {r["id"]: r.get("language") for r in wres.get("results") or []}
-    for e in excerpts:
-        e["language"] = langs.get(e["id"])
-    progress(-1.0, "Nano: Threads messen")
-    nres = run("nano", {"model_dir": st.model_dir, "threads": cores, "thread_candidates": candidates,
-                        "excerpts": excerpts})
+    # 0.5 review: a call or recording that starts during the comparison ends it at once (it runs at full power)
+    watch = CallWatch() if runner is None else None
+    try:
+        progress(-1.0, "Whisper: Ausschnitte wählen und Sprache erkennen")
+        wres = run("whisper", {"model": tr.plan().model_for("cpu"), "download_root": str(tr.download_root),
+                               "lanes": plan.lanes, "threads": plan.threads, "decoding": dec.to_dict()})
+        excerpts = [{k: v for k, v in e.items() if k != "chunks"} for e in wres.get("excerpts") or []]
+        langs = {r["id"]: r.get("language") for r in wres.get("results") or []}
+        for e in excerpts:
+            e["language"] = langs.get(e["id"])
+        progress(-1.0, "Nano: Threads messen")
+        nres = run("nano", {"model_dir": st.model_dir, "threads": cores, "thread_candidates": candidates,
+                            "excerpts": excerpts})
+    except TranscriptionError as exc:
+        if watch is not None and watch.why:
+            raise RuntimeError(f"Vergleich abgebrochen: {watch.why} – bitte danach noch einmal.") from exc
+        raise
+    finally:
+        if watch is not None:
+            watch.stop()
     cmp = compare_engines(wres, nres)
     cmp.update(at=datetime.now(UTC).astimezone().isoformat(timespec="seconds"), cores=cores,
                wall_s=round(time.monotonic() - started, 1), recordings=len(found))

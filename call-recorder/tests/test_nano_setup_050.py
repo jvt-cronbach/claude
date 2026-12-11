@@ -164,7 +164,7 @@ def test_install_success_writes_the_state_and_records_what_was_added(tmp_path: P
     assert st["revision"] == nano.REVISION and st["selftest"]["ok"]
     assert nano.load_state()["model_dir"].endswith("snap")
     assert any("torch wird geladen" in m for m in progress)
-    assert ["install", "-r", str(nano.requirements_file()), "-c", str(nano.constraints_file())] in pip.calls
+    assert ["install", *nano.pip_install_args()] in pip.calls
     assert json.loads(nano.attempt_file().read_text(encoding="utf-8"))["ok"] is True
     with pytest.raises(nano.NanoError, match="schon eingerichtet"):
         nano.Installer(pip=pip, worker=fake_worker(tmp_path)).run()

@@ -117,6 +117,21 @@ def attempt_file() -> Path:
     return paths.data_dir() / "experiments" / "nano_last_attempt.json"
 
 
+def pending_file() -> Path:
+    """Written before the set-up changes anything, removed once it is done or rolled back. Still there at the next
+    start = the set-up was ended hard (app killed, PC off): it holds the packages present BEFORE, so that „Versuch
+    entfernen“ and a new set-up know exactly what the experiment added."""
+    return paths.data_dir() / "experiments" / "nano_pending.json"
+
+
+def load_pending() -> dict[str, Any]:
+    try:
+        data = json.loads(pending_file().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) and isinstance(data.get("before"), dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def norm(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
@@ -127,8 +142,9 @@ def pinned_packages(path: Path | None = None) -> list[tuple[str, str]]:
         text = (path or requirements_file()).read_text(encoding="utf-8")
     except OSError:
         return out
-    for line in text.splitlines():
-        line = line.split("#", 1)[0].strip()
+    # a requirement may continue over several lines (``\``) with its ``--hash=sha256:...`` options
+    for line in re.sub(r"\\\r?\n", " ", text).splitlines():
+        line = re.sub(r"\s--hash=\S+", "", " " + line.split("#", 1)[0]).strip()
         m = re.fullmatch(r"([A-Za-z0-9_.\-]+)==([A-Za-z0-9_.+\-]+)(\s*;.*)?", line)
         if m:
             out.append((norm(m.group(1)), m.group(2)))
@@ -147,7 +163,44 @@ def base_packages() -> set[str]:
             m = re.match(r"\s*([A-Za-z0-9_.\-]+)\s*(==|>=|<=|~=|;|$)", line.split("#", 1)[0])
             if m and m.group(1):
                 names.add(norm(m.group(1)))
-    return names | {"pip", "callrec"}
+    return names | {"pip", "callrec"} | installed_dependencies(names)
+
+
+def installed_dependencies(roots: set[str]) -> set[str]:
+    """Everything the installed packages ``roots`` depend on, transitively (markers evaluated on this PC).
+
+    A package of the app's environment that no requirement file names - ``colorama``, which click and tqdm pull in
+    on Windows only and which requirements-nano.txt pins as well - is never uninstalled by „Versuch entfernen“."""
+    from importlib import metadata
+
+    try:
+        from packaging.requirements import Requirement
+    except ImportError:  # pragma: no cover - packaging is part of the environment
+        Requirement = None  # type: ignore[assignment,misc]  # noqa: N806
+    seen: set[str] = set()
+    todo = list(roots)
+    while todo:
+        try:
+            reqs = metadata.distribution(todo.pop()).requires or []
+        except Exception:  # noqa: BLE001 - not installed (e.g. the CUDA packages): nothing below it
+            continue
+        for r in reqs:
+            dep = ""
+            try:
+                if Requirement is not None:
+                    req = Requirement(r)
+                    if req.marker is not None and not req.marker.evaluate({"extra": ""}):
+                        continue
+                    dep = norm(req.name)
+            except Exception:  # noqa: BLE001 - unparsable: keep the name, to be safe
+                dep = ""
+            if not dep:
+                m = re.match(r"\s*([A-Za-z0-9_.\-]+)", r)
+                dep = norm(m.group(1)) if m else ""
+            if dep and dep not in seen:
+                seen.add(dep)
+                todo.append(dep)
+    return seen
 
 
 def file_sha256(path: Path) -> str:
@@ -203,6 +256,9 @@ def status(state: dict[str, Any] | None = None, importable: Callable[[], bool] =
     """Is the engine selectable? Only after a passed self-test with the current requirement pins."""
     st = load_state() if state is None else state
     if not st:
+        if state is None and load_pending():
+            return Status("broken", "Eine Einrichtung wurde unterbrochen – „Versuch entfernen“ räumt auf (entfernt "
+                                    "nur, was sie hinzugefügt hat).")
         return Status("absent", "Nicht eingerichtet.")
     model_dir = str(st.get("model_dir") or "")
     if not Path(model_dir, "model.safetensors").is_file():
@@ -293,6 +349,12 @@ def plan_text(plan: dict[str, Any] | None = None) -> str:
 
 
 # -- running pip and workers ------------------------------------------------------------------------
+def pip_install_args() -> list[str]:
+    """``pip install`` arguments of the experiment (set-up and its dry run; the update helper uses the same): every
+    package pinned with the SHA-256 of its files on PyPI (hash-checking mode), the app's pins as constraints."""
+    return ["--require-hashes", "-r", str(requirements_file()), "-c", str(constraints_file())]
+
+
 def _python() -> str:
     from callrec.asr.transcriber import console_python
 
@@ -362,6 +424,25 @@ def pip_line_text(line: str) -> str:
 
 
 # -- set-up --------------------------------------------------------------------------------------------
+WORKER_TIMEOUT_S = 30 * 60.0  # self-test / Whisper reference worker (normally 1-3 min)
+
+
+def kill_after(proc: Any, seconds: float, flag: list[str], clock: Callable[[], float] = time.monotonic,
+               sleep: Callable[[float], None] = time.sleep) -> bool:
+    """Control thread of a worker: kill it after ``seconds``; appends a reason to ``flag``. True = killed."""
+    end = clock() + seconds
+    while proc.poll() is None:
+        if clock() >= end:
+            flag.append(f"Zeitlimit von {seconds / 60:.0f} min überschritten")
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            return True
+        sleep(1.0)
+    return False
+
+
 @dataclass
 class Installer:
     """One set-up run. The steps are injectable for tests (``pip``, ``worker``)."""
@@ -374,6 +455,7 @@ class Installer:
     worker: Callable[[list[str], Callable[[str], None]], int] | None = None
     cancelled: Callable[[], bool] = lambda: False
     log_lines: list[str] = field(default_factory=list)
+    _timed_out: list[str] = field(default_factory=list)
 
     def _say(self, text: str, frac: float | None = None) -> None:
         self.log_lines.append(text)
@@ -390,7 +472,18 @@ class Installer:
         from callrec.asr.transcriber import console_python, run_child
 
         cmd = [console_python(), "-m", "callrec.asr.worker", *args]
-        return run_child(cmd, paths.log_dir() / "nano.log", feed, role="experiment")
+        # 0.5 review: a hung self-test (deadlock in a native runtime, a model that never finishes) must not keep
+        # the set-up "running" forever - it is ended and the set-up rolled back; the download has its own
+        # network timeouts and may take long on a slow line
+        limit = None if "--nano-download" in args else WORKER_TIMEOUT_S
+        timed_out = self._timed_out
+
+        def control(proc: Any) -> None:
+            if limit:
+                kill_after(proc, limit, timed_out)
+
+        return run_child(cmd, paths.log_dir() / "nano.log", feed, control=control if limit else None,
+                         role="experiment")
 
     def run(self) -> dict[str, Any]:
         if load_state():
@@ -398,21 +491,29 @@ class Installer:
         req = requirements_file()
         if not req.is_file():
             raise NanoError(f"{req.name} fehlt im Programmordner.")
-        before_model = model_root().exists()
+        pending = load_pending()  # an earlier set-up was ended hard: its baseline still holds
+        before_model = bool(pending.get("model_existed")) if pending else model_root().exists()
         before: dict[str, str] = {}
         added_pkgs: list[str] = []
         attempt: dict[str, Any] = {"at": datetime.now().astimezone().isoformat(timespec="seconds"), "ok": False}
         try:
             self._say("Prüfe die Python-Umgebung …", None)
-            before = installed_packages(self.pip)
+            now_installed = installed_packages(self.pip)
+            if pending:
+                before = {str(k): str(v) for k, v in pending["before"].items()}
+            else:
+                before = now_installed
+                p = pending_file()
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(json.dumps({"before": before, "model_existed": before_model, "at": attempt["at"]}),
+                             encoding="utf-8")
             with tempfile.TemporaryDirectory() as tmp:
                 rep = Path(tmp) / "report.json"
-                rc, out = self.pip(["install", "--dry-run", "--quiet", "--report", str(rep), "-r", str(req),
-                                    "-c", str(constraints_file())])
+                rc, out = self.pip(["install", "--dry-run", "--quiet", "--report", str(rep), *pip_install_args()])
                 if rc != 0 or not rep.exists():
                     raise NanoError(f"Die Pakete lassen sich hier nicht installieren (pip, Code {rc}): {out[-300:]}")
                 report = json.loads(rep.read_text(encoding="utf-8"))
-            added, changed = dry_run_changes(report, before)
+            added, changed = dry_run_changes(report, now_installed)
             if changed:
                 raise NanoError("Die Einrichtung würde vorhandene Pakete verändern – abgebrochen, nichts installiert: "
                                 + ", ".join(changed))
@@ -424,7 +525,7 @@ class Installer:
                 if text:
                     self.progress(None, text)
 
-            rc, out = self.pip(["install", "-r", str(req), "-c", str(constraints_file())], on_line)
+            rc, out = self.pip(["install", *pip_install_args()], on_line)
             after = installed_packages(self.pip)
             added_pkgs = sorted(n for n in after if n not in before)
             if rc != 0:
@@ -445,6 +546,7 @@ class Installer:
                      "requirements_sha256": file_sha256(req), "selftest": selftest,
                      "python": sys.version.split()[0]}
             save_state(state)
+            pending_file().unlink(missing_ok=True)
             attempt["ok"] = True
             self._say("Eingerichtet: Transcribe 2 Nano ist jetzt als Versuch auswählbar.", 1.0)
             return state
@@ -463,19 +565,23 @@ class Installer:
                 pass
 
     def _rollback(self, before: dict[str, str], added: list[str], model_existed: bool) -> None:
+        complete = bool(before)  # without the baseline nothing certain can be said: the marker stays
         try:
             now = installed_packages(self.pip) if before else {}
         except NanoError:
-            now = {}
+            now, complete = {}, False
         new = sorted(set(added) | {n for n in now if before and n not in before})
         new = [n for n in new if n not in base_packages()]
         if new:
             rc, out = self.pip(["uninstall", "-y", *new])
             if rc != 0:
+                complete = False
                 log.warning("Versuch Nano: Pakete nicht vollständig entfernt (%s): %s", rc, out[-300:])
         if not model_existed:
             shutil.rmtree(model_root(), ignore_errors=True)
         state_file().unlink(missing_ok=True)
+        if complete:  # else „Versuch entfernen“ (status "broken") finishes the job with the marker's baseline
+            pending_file().unlink(missing_ok=True)
 
     def _download(self) -> tuple[str, dict[str, str]]:
         from callrec.asr.download import DownloadDisplay
@@ -538,8 +644,9 @@ class Installer:
             if out_path.exists():
                 res = json.loads(out_path.read_text(encoding="utf-8"))
             else:
+                why = f"{self._timed_out[-1]}, " if self._timed_out else ""
                 res = {"ok": False, "checks": [{"name": "Selbsttest", "ok": False,
-                                                "detail": f"Prozess endete mit Code {rc} "
+                                                "detail": f"{why}Prozess endete mit Code {rc} "
                                                           f"(Details: {paths.log_dir() / 'nano.log'})"}]}
         res["at"] = datetime.now().astimezone().isoformat(timespec="seconds")
         return dict(res)
@@ -606,7 +713,7 @@ def busy_reason() -> str:
 
     with _ACTIVE_LOCK:
         running = bool(_ACTIVE)
-    return "Gerade läuft eine Transkription oder Messung – bitte danach entfernen." if running else ""
+    return "Gerade läuft eine Transkription oder Messung – bitte danach." if running else ""
 
 
 def remove(pip: Callable[..., tuple[int, str]] = run_pip, progress: ProgressFn = lambda f, m: None) -> list[str]:
@@ -616,12 +723,16 @@ def remove(pip: Callable[..., tuple[int, str]] = run_pip, progress: ProgressFn =
     done: list[str] = []
     keep = base_packages()
     names = {norm(p.split("==")[0]) for p in st.get("packages") or []}
-    if not st:  # a set-up that was interrupted hard: the pins of the file (only what is installed now)
+    pending = load_pending()
+    if not st:  # a set-up that was interrupted hard
         try:
             inst = installed_packages(pip)
         except NanoError:
             inst = {}
-        names = {n for n, _v in pinned_packages() if n in inst}
+        if pending:  # exactly what was added since it started
+            names = {n for n in inst if n not in pending["before"]}
+        else:  # no record at all: the pins of the file that are installed now (never what the app needs, below)
+            names = {n for n, _v in pinned_packages() if n in inst}
     names = {n for n in names if n not in keep}
     if names:
         progress(None, f"Entferne {len(names)} Pakete …")
@@ -635,5 +746,6 @@ def remove(pip: Callable[..., tuple[int, str]] = run_pip, progress: ProgressFn =
         shutil.rmtree(root, ignore_errors=True)
         done.append(f"Modell gelöscht ({root}).")
     state_file().unlink(missing_ok=True)
+    pending_file().unlink(missing_ok=True)
     done.append("Versuch entfernt – transkribiert wird wieder nur mit Whisper.")
     return done
