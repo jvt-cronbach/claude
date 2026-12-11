@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "version": "0.5.0",
-  "commit": "912a46ea54794ac1eee26d02cd22c867ddbed0ad",
+  "commit": "a8c7d89e9a585f282eb0615ca87e65649eac821f",
   "date": "2026-12-11",
   "notes": [
     "Rückstand begrenzt: Wartet die älteste noch nicht verarbeitete Aufnahme länger als 12 Stunden (Einstellung „Rückstand begrenzen“, 0 = aus), wird bei „Automatisch“ auch während eines Calls im Sparmodus weitergerechnet – eine Spur, niedrigste Priorität, Windows-Effizienzmodus, im Mittel höchstens zwei Kerne –, bis der Rückstand wieder unter der Grenze liegt. Ohne Call und am Netzteil wird wie bisher mit voller Kraft abgearbeitet.",
