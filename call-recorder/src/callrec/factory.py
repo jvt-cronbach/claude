@@ -60,7 +60,7 @@ def build_components(cfg: Config, profiles: ProfileStore | None = None) -> Compo
         from callrec.throttle import WorkerThrottle
 
         throttle = WorkerThrottle(lambda: cfg.processing.during_call, kind="pause",
-                                  unload_after_s=cfg.processing.unload_after_minutes * 60.0)
+                                  unload_after_s=cfg.processing.unload_after_minutes * 60.0, lane_threads=threads)
         return run_in_child(speaker_job(cfg, audio, threads), work_dir, progress, throttle=throttle)
 
     def summarizer():  # type: ignore[no-untyped-def]

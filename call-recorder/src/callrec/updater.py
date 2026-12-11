@@ -48,7 +48,7 @@ TIP_REF = "refs/callrec/update-tip"
 REMOTE = "callrec-update"  # remote whose URL is (re)set from config.toml before every fetch
 # files whose change means "reinstall the dependencies"
 REQUIREMENT_FILES = tuple(f"{SUBDIR}/{n}" for n in ("requirements.txt", "requirements-cuda.txt", "constraints-win.txt",
-                                                     "pyproject.toml"))
+                                                     "requirements-nano.txt", "pyproject.toml"))
 FETCH_TIMEOUT_S = 180  # whole fetch; a VPN that blocks GitHub fails within this
 GIT_ENV = {
     "GIT_TERMINAL_PROMPT": "0",  # never hang on a console prompt (Git Credential Manager still shows its window)
@@ -280,6 +280,12 @@ def helper_plan(check: UpdateCheck, target: str, version: str, mode: str = "upda
         cuda = importlib.util.find_spec("nvidia.cublas") is not None
     except (ImportError, ValueError):
         cuda = False
+    try:  # 0.5: the Transcribe 2 Nano experiment is installed - its pinned packages are reinstalled too
+        from callrec.asr import nano
+
+        with_nano = bool(nano.load_state())
+    except Exception:  # noqa: BLE001 - never block an update over the experiment
+        with_nano = False
     return {
         "mode": mode,  # update | restore
         "repo_root": check.repo_root,
@@ -292,6 +298,7 @@ def helper_plan(check: UpdateCheck, target: str, version: str, mode: str = "upda
         "previous_version": check.installed_version,
         "requirements_changed": check.requirements_changed,
         "with_cuda": cuda,
+        "with_nano": with_nano,
         "app_pid": os.getpid(),
         "restart": [str(pythonw if pythonw.exists() else exe), "-m", "callrec", "tray"],
         "log": str(paths.log_dir() / "update.log"),

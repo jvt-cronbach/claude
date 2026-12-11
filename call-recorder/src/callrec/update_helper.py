@@ -6,7 +6,8 @@ Started by :func:`callrec.updater.launch_helper` with a plan file. Steps:
 2. ``git checkout --detach <target>``; verify ``HEAD == target`` and a clean ``call-recorder`` tree
    (nothing of the new version runs before this check);
 3. only if the requirement files changed: copy the venv to ``.venv.previous`` and reinstall the
-   pinned dependencies (plus the NVIDIA packages if they were installed);
+   pinned dependencies (plus the NVIDIA packages and the Transcribe 2 Nano experiment's packages if
+   they were installed);
 4. run ``python -m callrec postinstall`` of the new version (shortcut, autostart, GPU check,
    install record) and ``python -m callrec --version`` as smoke test;
 5. restart the app. On any failure: check out the previous commit, put the previous venv back,
@@ -149,6 +150,10 @@ class Helper:
         self.run([py, "-m", "pip", "install", "-r", "requirements.txt", "-c", "constraints-win.txt"], cwd=root)
         if self.p.get("with_cuda"):
             self.run([py, "-m", "pip", "install", "-r", "requirements-cuda.txt", "-c", "constraints-win.txt"], cwd=root)
+        if self.p.get("with_nano") and Path(root, "requirements-nano.txt").exists():
+            # the Transcribe 2 Nano experiment (0.5): its pins follow the release; the app asks for a new
+            # self-test before it uses the engine again (callrec.asr.nano.status)
+            self.run([py, "-m", "pip", "install", "-r", "requirements-nano.txt", "-c", "constraints-win.txt"], cwd=root)
         self.run([py, "-m", "pip", "install", "--no-deps", "-e", "."], cwd=root)
 
     def post_install(self) -> None:

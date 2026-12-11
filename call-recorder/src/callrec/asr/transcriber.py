@@ -31,6 +31,16 @@ class TranscriptionError(RuntimeError):
     pass
 
 
+class EngineFailedError(TranscriptionError):
+    """0.5: the chosen engine (Transcribe 2 Nano) gave no usable result - the caller transcribes with
+    Whisper instead and says so. ``reason`` is plain German."""
+
+    def __init__(self, reason: str, engine: str = "nano") -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.engine = engine
+
+
 @dataclass
 class SessionResult:
     asr: dict[str, AsrResult]
@@ -104,6 +114,7 @@ class WorkerOutput:
         self.timing: dict[str, float] = {}
         self.stage = ""  # last STAGE reported by the worker ("download" = failed while downloading)
         self.download = DownloadDisplay()
+        self.engine_failed = ""  # 0.5: ENGINEFAILED <reason> of the session worker
 
     def _report(self, frac: float, msg: str = "") -> None:
         try:
@@ -136,6 +147,8 @@ class WorkerOutput:
                 text = self.download.feed(parts)
                 if text:
                     self._report(-1.0, text)
+            elif kind == "ENGINEFAILED":
+                self.engine_failed = line.strip().split(" ", 1)[1] if len(parts) > 1 else "unbekannter Grund"
             elif kind == "TIMING" and len(parts) >= 4:
                 self.timing = {"download_s": float(parts[1]), "load_s": float(parts[2]), "transcribe_s": float(parts[3])}
         except (ValueError, IndexError):
@@ -354,7 +367,22 @@ class WhisperSubprocessTranscriber:
 
     def session_job(self, device: str, tracks: dict[str, Path], outs: dict[str, Path], language: dict[str, Any],
                     initial_prompt: str, hotwords: str, profile: str | None, plan: AsrThreads,
-                    active_lanes: int) -> dict[str, Any]:
+                    active_lanes: int, engine: str = "whisper") -> dict[str, Any]:
+        from callrec.asr.profiles import decoding_for
+
+        c = self.cfg
+        job = self._whisper_job(device, tracks, outs, language, initial_prompt, hotwords, profile, plan, active_lanes)
+        if engine != "whisper":
+            from callrec.asr import nano
+
+            job.update(engine=engine, engine_spec=nano.engine_spec(), lanes=1, threads=plan.total, active_lanes=min(1, active_lanes),
+                       options={**job["options"], "initial_prompt": "", "hotwords": ""})
+            job["decoding"] = {**decoding_for(c, profile).to_dict(), "batched": False, "engine": engine}
+        return job
+
+    def _whisper_job(self, device: str, tracks: dict[str, Path], outs: dict[str, Path], language: dict[str, Any],
+                     initial_prompt: str, hotwords: str, profile: str | None, plan: AsrThreads,
+                     active_lanes: int) -> dict[str, Any]:
         from callrec.asr.profiles import decoding_for
 
         c = self.cfg
@@ -378,7 +406,7 @@ class WhisperSubprocessTranscriber:
         initial_prompt: str = "", hotwords: str = "", progress: ProgressFn = lambda f: None,
         profile: str | None = None, reserve_threads: int = 0, during_call: str = "auto",
         busy: Callable[[], bool] | None = None, unload_after_s: float = 0.0,
-        throttle_fn: Callable[[str], Any] | None = None,
+        throttle_fn: Callable[[str], Any] | None = None, engine: str = "whisper",
     ) -> SessionResult:
         """Language detection and both tracks in ONE worker process (model loaded once).
 
@@ -387,7 +415,10 @@ class WhisperSubprocessTranscriber:
         (pause), one lane at idle priority in efficiency mode (gentle) or one lane (reduce). A worker
         paused for ``unload_after_s`` is ended and started again after the call from its checkpoint
         (finished pieces are not transcribed again). ``busy`` (tests): replaces the call/recording
-        signal; ``throttle_fn(mode)`` replaces :func:`callrec.throttle.current`."""
+        signal; ``throttle_fn(mode)`` replaces :func:`callrec.throttle.current`.
+
+        ``engine`` (0.5): "whisper" or "nano" (experiment, CPU only). A Nano worker that fails or gives an
+        implausible result raises :class:`EngineFailedError` - the caller transcribes with Whisper."""
         from callrec import throttle as th
 
         if throttle_fn is None:
@@ -405,7 +436,12 @@ class WhisperSubprocessTranscriber:
         checkpoint = work_dir / "asr_checkpoint"
         _CANCEL.clear()
         self.last_stats = {}
-        for device in self.devices_to_try():
+        other = engine != "whisper"
+        if other and (language or {}).get("mode") == "auto":
+            # the app's decision (Whisper's detection, German prior) in a process of its own - Whisper and
+            # PyTorch never compute in one process (each brings Intel OpenMP); the engine gets it forced
+            language = {"mode": "forced", "decision": self._decide_for_engine(tracks, language, work_dir, progress)}
+        for device in (["cpu"] if other else self.devices_to_try()):
             unloads = 0
             while True:
                 for p in (res_path, *outs.values()):
@@ -413,10 +449,13 @@ class WhisperSubprocessTranscriber:
                         p.unlink()
                 t_now = throttle_fn(during_call)
                 plan = self.thread_plan(device, reserve_threads, gentle=t_now.action == th.GENTLE)
-                ctl = th.WorkerThrottle(lambda: during_call, lanes=plan.lanes, busy_lanes=plan.busy_lanes,
-                                        unload_after_s=unload_after_s, current_fn=throttle_fn)
+                lanes = 1 if other else plan.lanes
+                ctl = th.WorkerThrottle(lambda: during_call, lanes=lanes, busy_lanes=plan.busy_lanes,
+                                        unload_after_s=unload_after_s, current_fn=throttle_fn,
+                                        lane_threads=plan.total if other else plan.threads)
                 first = int(ctl.initial().split()[1])
-                job = self.session_job(device, tracks, outs, language, initial_prompt, hotwords, profile, plan, first)
+                job = self.session_job(device, tracks, outs, language, initial_prompt, hotwords, profile, plan, first,
+                                       engine)
                 job["checkpoint"] = str(checkpoint)
                 job_path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
                 cmd = self.command_prefix + ["--session", str(job_path), "--out", str(res_path)]
@@ -456,12 +495,19 @@ class WhisperSubprocessTranscriber:
                 wall = time.monotonic() - started
                 stats = {"timing": {**dict(res.get("timing") or {}), "wall_s": round(wall, 2)},
                          "threads": plan.to_dict(), "tracks": dict(res.get("tracks") or {}),
-                         "decoding": dict(res.get("decoding") or {}), "pieces": res.get("pieces")}
+                         "decoding": dict(res.get("decoding") or {}), "pieces": res.get("pieces"),
+                         "engine": dict(res.get("engine") or {"engine": "whisper"})}
                 if unloads:
                     stats["unloaded_during_call"] = unloads
                     stats["resumed_pieces"] = res.get("resumed_pieces")
                 self.last_stats = stats
                 return SessionResult(asr, dict(res.get("language_detection") or {}), stats)
+            if other:  # never "try the CPU next" for the experiment: Whisper takes over
+                from callrec.asr.engines import label
+
+                why = output.engine_failed or f"Arbeitsprozess endete mit Exit-Code {rc} (Details: {log_path})"
+                log.warning("%s fehlgeschlagen: %s", label(engine), why)
+                raise EngineFailedError(why, engine)
             msg = f"Transkription auf {device.upper()} fehlgeschlagen (Exit-Code {rc}), Details: {log_path}"
             log.warning(msg)
             errors.append(msg)
@@ -469,6 +515,30 @@ class WhisperSubprocessTranscriber:
                 WhisperSubprocessTranscriber._cuda_failed = True
                 self._on_cuda_failed(f"Transkription auf CUDA fehlgeschlagen (Exit-Code {rc})")
         raise TranscriptionError("; ".join(errors))
+
+    def _decide_for_engine(self, tracks: dict[str, Path], spec: dict[str, Any], work_dir: Path,
+                           progress: ProgressFn) -> dict[str, Any]:
+        """Language decision for another engine (0.5): Whisper's ``--detect-language`` worker, the app's rule."""
+        from callrec.asr import language as lang
+
+        names = list(tracks)
+        candidates = list(spec.get("candidates") or ["de"])
+        prior = candidates[0]
+        try:
+            raw = self.detect_languages(tracks, work_dir / "language_detect.json",
+                                        progress=lambda f, m="": progress(-1.0, m or "Sprache wird erkannt"))
+            if not raw.get("multilingual_model", True):
+                return lang.forced("en", names, "das gewählte Modell kann nur Englisch")
+            windows = {t: list(((raw.get("tracks") or {}).get(t) or {}).get("windows") or []) for t in names}
+            decision = lang.decide(windows, candidates, float(spec.get("threshold", 0.75)),
+                                   float(spec.get("min_speech_s", 20.0)))
+            decision["detect_s"] = raw.get("detect_s")
+            return decision
+        except TranscriptionCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the detection is an optimisation: the prior language
+            log.warning("Spracherkennung fehlgeschlagen (%s: %s) - verwende %s", exc.__class__.__name__, exc, prior)
+            return {**lang.forced(prior, names, "Vorgabe – Spracherkennung fehlgeschlagen"), "mode": "prior"}
 
     @staticmethod
     def _stats(timing: dict[str, float], audio_s: float, wall_s: float) -> dict[str, Any]:

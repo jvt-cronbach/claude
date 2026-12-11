@@ -113,6 +113,13 @@
     llm_models: () => R({ models: ["gemma3:12b"], version: "0.9", can_pull: true }),
     pull_llm_model: () => R({ ok: true }),
     benchmark: (a) => R(a === "start" ? { ok: true } : FIX.settings.speed),
+    nano_experiment: (a) => {
+      if (a === "info") return R(FIX.settings.nano);
+      setTimeout(() => window.cr.emit("nano", { action: a, status: "Pakete: torch wird geladen", fraction: null }), 50);
+      setTimeout(() => window.cr.emit("nano", { action: a, status: "Eingerichtet – Transcribe 2 Nano ist jetzt als Versuch auswählbar.", fraction: 1, done: true, info: FIX.nano_ready }), 200);
+      return R({ ok: true });
+    },
+    process_backlog: () => { state.throttle = { action: "full", override: true, reason: "Teams-Anruf läuft", mode: "auto", resolved: "pause", text: "Verarbeitung läuft trotz Call (von Hand)" }; return R({ ok: true, text: "Die wartenden Aufnahmen werden jetzt mit voller Kraft verarbeitet – nur für diesen Call." }); },
     whisper_models: () => R({ models: [], total: "0 B", root: "C:\\models", effective: "CPU, large-v3-turbo (int8)" }),
     prompts: (a) => R(a === "get" ? { prompts: [{ key: "system", label: "System-Anweisung", text: "Du bist …", placeholders: {}, default: "Standard" }, { key: "final", label: "Protokoll-Vorlage", text: "{material}", placeholders: { material: "Transkript" }, default: "Std" }], dir: "C:\\prompts" } : { ok: true, text: "Gespeichert." }),
     text_file: (k, t) => R(t === undefined || t === null ? { text: "Hafenkante\n", path: "C:\\glossar.txt" } : { ok: true }),

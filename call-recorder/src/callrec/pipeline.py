@@ -181,6 +181,7 @@ class Pipeline:
         self.c = components
         self._language: str | None = None  # one-off override for run(): "de", "en", ... or "auto"
         self._profile: str | None = None  # one-off transcription profile for run()
+        self._engine: str | None = None  # 0.5: one-off recognition engine for run() ("whisper" | "nano")
         self._should_cancel: Callable[[], bool] = lambda: False
         self._timing: dict[str, Any] = {}  # details of this run's stages (meta processing.timings)
         self._parallel: Any = None  # speaker separation running alongside the transcription
@@ -211,6 +212,7 @@ class Pipeline:
             "hotwords": self.hotwords(),
             "preset": self.cfg.active_preset,
             "effective_profile": decoding_for(self.cfg.transcription, self._profile).to_dict(),
+            "engine": self._engine or self.cfg.transcription.engine,
         }
 
     def parallel_diarization(self) -> bool:
@@ -265,6 +267,7 @@ class Pipeline:
         language: str | None = None,
         should_cancel: Callable[[], bool] | None = None,
         profile: str | None = None,
+        engine: str | None = None,
     ) -> ProcessResult:
         """``language`` overrides transcription.language for this run ("auto" = detect again).
 
@@ -273,6 +276,7 @@ class Pipeline:
         via ``cancel_running_workers``."""
         self._language = language or None
         self._profile = profile or None
+        self._engine = engine or None
         self._should_cancel = should_cancel or (lambda: False)
         self._timing, self._parallel, self._mix_pending = {}, None, False
         wanted = set(steps)
@@ -461,9 +465,25 @@ class Pipeline:
                 "threshold": tcfg.language_switch_threshold, "min_speech_s": tcfg.language_min_speech_s,
                 "windows": dec.detection_windows, "early_stop": dec.detection_early_stop}
 
+    def engine_choice(self) -> tuple[str, str, str]:
+        """(engine to use, engine asked for, note): Transcribe 2 Nano only while the experiment is set up and its
+        self-test passed - otherwise Whisper, with a note (0.5)."""
+        from callrec.asr.engines import NANO, WHISPER
+
+        requested = (self._engine or self.cfg.transcription.engine or WHISPER).strip().lower()
+        if requested != NANO:
+            return WHISPER, WHISPER, ""
+        from callrec.asr import nano
+
+        st = nano.status()
+        if not st.ready:
+            return WHISPER, NANO, f"Transcribe 2 Nano ist nicht nutzbar ({st.text}) – mit Whisper transkribiert."
+        return NANO, NANO, ""
+
     def _transcribe_session(self, rec: Recording, result: ProcessResult, progress: Callable[..., None], fa: Any,
-                            transcriber: Any, prompt: str, hotwords: str) -> None:
-        """0.4: one worker process for the language detection and both tracks."""
+                            transcriber: Any, prompt: str, hotwords: str, engine: str = "whisper",
+                            engine_meta: dict[str, Any] | None = None) -> None:
+        """0.4: one worker process for the language detection and both tracks (0.5: with ``engine``)."""
         run_id = _run_id()
         selection = str(getattr(transcriber, "selection_note", "") or "")
         if selection:
@@ -482,6 +502,8 @@ class Pipeline:
         extra: dict[str, Any] = {}
         if _accepts(transcriber.transcribe_session, "unload_after_s"):
             extra["unload_after_s"] = self.cfg.processing.unload_after_minutes * 60.0
+        if engine != "whisper":
+            extra["engine"] = engine
         res = transcriber.transcribe_session(
             tracks, {t: rec.asr_path(t) for t in tracks}, language=spec, work_dir=rec.data_dir,
             initial_prompt=prompt, hotwords=hotwords, progress=session_progress, profile=self._profile,
@@ -527,15 +549,48 @@ class Pipeline:
             result.messages.append(f"Warnung: {w}")
         if selection:
             tmeta["selection_note"] = selection
+        tmeta["engine"] = {**(engine_meta or {}), "used": engine, **({"info": stats["engine"]} if stats.get("engine") else {})}
+        tmeta["engine"].setdefault("requested", engine)
         rec.update_meta(["processing", "transcription"], tmeta)
 
     def _transcribe_tracks(self, rec: Recording, result: ProcessResult, progress: Callable[..., None], fa: Any,
                            transcriber: Any, prompt: str, hotwords: str) -> None:
+        engine, requested, note = self.engine_choice()
+        if engine != "whisper" and not _accepts(getattr(transcriber, "transcribe_session", None), "engine"):
+            engine, note = "whisper", "Diese Transkription kennt nur Whisper."
+        engine_meta: dict[str, Any] = {"requested": requested}
+        if note:
+            engine_meta["fallback_reason"] = note
+            result.messages.append(f"Hinweis: {note}")
+            log.warning("%s: %s", rec.folder.name, note)
         if callable(getattr(transcriber, "transcribe_session", None)):
-            from callrec.asr.transcriber import TranscriptionCancelled, TranscriptionError
+            from callrec.asr.transcriber import EngineFailedError, TranscriptionCancelled, TranscriptionError
 
             try:
-                return self._transcribe_session(rec, result, progress, fa, transcriber, prompt, hotwords)
+                if engine != "whisper":
+                    from callrec.asr.engines import label
+
+                    result.messages.append(f"Transkription mit {label(engine)}")
+                    if hotwords or prompt:
+                        result.messages.append("Hinweis: Glossar und Zusatzkontext wirken bei Transcribe 2 Nano nicht "
+                                               "(die Korrekturliste gilt weiter).")
+                    try:
+                        return self._transcribe_session(rec, result, progress, fa, transcriber, prompt, hotwords,
+                                                        engine, engine_meta)
+                    except EngineFailedError as exc:
+                        if self._should_cancel():
+                            raise ProcessingCancelled() from exc
+                        why = f"Transcribe 2 Nano lieferte kein brauchbares Ergebnis ({exc.reason}) – diese " \
+                              "Aufnahme wurde mit Whisper transkribiert."
+                        log.warning("%s: %s", rec.folder.name, why)
+                        result.messages.append(f"Hinweis: {why}")
+                        engine_meta["fallback_reason"] = why
+                        for track in ("mic", "remote"):
+                            p = rec.asr_path(track)
+                            if p.exists():
+                                p.unlink()
+                return self._transcribe_session(rec, result, progress, fa, transcriber, prompt, hotwords,
+                                                 "whisper", engine_meta)
             except TranscriptionCancelled:
                 raise
             except (TranscriptionError, OSError, ValueError, KeyError) as exc:
@@ -553,13 +608,14 @@ class Pipeline:
                     if p.exists():
                         p.unlink()
                 self._transcribe_tracks_sequential(rec, result, progress, fa, transcriber, prompt, hotwords,
-                                                   fallback=str(exc))
+                                                   fallback=str(exc), engine_meta=engine_meta)
                 return None
-        return self._transcribe_tracks_sequential(rec, result, progress, fa, transcriber, prompt, hotwords)
+        return self._transcribe_tracks_sequential(rec, result, progress, fa, transcriber, prompt, hotwords,
+                                                  engine_meta=engine_meta)
 
     def _transcribe_tracks_sequential(self, rec: Recording, result: ProcessResult, progress: Callable[..., None],
                                       fa: Any, transcriber: Any, prompt: str, hotwords: str,
-                                      fallback: str = "") -> None:
+                                      fallback: str = "", engine_meta: dict[str, Any] | None = None) -> None:
         """Up to 0.3 (and the fallback of the 0.4 session): language detection, then one worker per track."""
         run_id = _run_id()
         asr_meta: dict[str, Any] = {}
@@ -620,6 +676,7 @@ class Pipeline:
             result.messages.append(f"Warnung: {w}")
         if selection:
             tmeta["selection_note"] = selection
+        tmeta["engine"] = {"requested": "whisper", **(engine_meta or {}), "used": "whisper"}
         rec.update_meta(["processing", "transcription"], tmeta)
 
     def _decide_language(self, rec: Recording, transcriber: Any, tracks: dict[str, Any],
@@ -1257,7 +1314,11 @@ class Pipeline:
         note = ""
         if tmeta.get("mic"):
             m = tmeta["mic"]
-            note = f"faster-whisper {m.get('model', '')} ({m.get('device', '')}"
+            used = str((tmeta.get("engine") or {}).get("used") or "whisper")
+            if used == "nano":
+                note = f"Transcribe 2 Nano (Versuch) ({m.get('device', '')}"
+            else:
+                note = f"faster-whisper {m.get('model', '')} ({m.get('device', '')}"
             note += f", {m['compute_type']})" if m.get("compute_type") and m.get("device") == "cpu" else ")"
             session_rtf = (tmeta.get("timing") or {}).get("rtf")
             rtf = (m.get("timing") or {}).get("rtf")
@@ -1271,6 +1332,8 @@ class Pipeline:
                 note += f", Echtzeitfaktor {rtf:.2f}"
             if tmeta.get("selection_note"):
                 note += f" – {tmeta['selection_note']}"
+            if (tmeta.get("engine") or {}).get("requested") == "nano" and used != "nano":
+                note += " – Transcribe 2 Nano war gewählt, Whisper hat übernommen"
         settings = {
             "transcription": tmeta.get("settings", {}),
             "diarization": dmeta.get("settings", {}),

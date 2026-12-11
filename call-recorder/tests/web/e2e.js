@@ -475,6 +475,45 @@ async function overflow(p) {
     await p.context().close();
   });
 
+  await scenario("nano_experiment_and_backlog", async check => {
+    const p = await page(browser, { route: "settings" });
+    await p.waitForSelector(".subnav");
+    await p.click("[data-act=setpage][data-page=transcription]");
+    await p.waitForSelector("[data-testid=nano]");
+    let txt = await p.textContent("[data-testid=nano]");
+    check(txt.includes("nicht eingerichtet") && txt.includes("Whisper bleibt der Standard"), "Karte: nicht eingerichtet");
+    check(await p.$("select[data-field='transcription.engine']") !== null, "Erkennung wählbar");
+    check((await p.textContent(".set-col")).includes("Rückstand begrenzen"), "Rückstandsgrenze einstellbar");
+    await p.click("[data-act=nano][data-a=install]");
+    await p.waitForSelector(".modal [data-act=ask-ok]");
+    const plan = await p.textContent(".modal");
+    check(plan.includes("torch 2.15.0") && plan.includes("huggingface.co") && plan.includes("Selbsttest"), "Plan mit Paketen, Quellen und Selbsttest");
+    await p.click(".modal [data-act=ask-ok]");
+    await p.waitForFunction(() => document.querySelector("[data-testid=nano-compare]"));
+    check((await calls(p)).some(c => c[0] === "nano_experiment" && c[1] === "install"), "Einrichtung gestartet");
+    txt = await p.textContent("[data-testid=nano]");
+    check(txt.includes("eingerichtet") && txt.includes("6,2-mal schneller"), "eingerichtet, Vergleich sichtbar");
+    check(await p.$("[data-act=nano][data-a=compare]") !== null && await p.$("[data-act=nano][data-a=remove]") !== null, "Vergleichen und Entfernen");
+    await p.click("[data-testid=nano-compare] details summary");
+    check((await p.textContent("table.diff")).includes("Kremer"), "Unterschiede nebeneinander");
+    check(await p.evaluate(() => !window.__xss), "kein Skript aus dem Text");
+    const o = await overflow(p);
+    check(o.length === 0, `Überlauf: ${o.join(" | ")}`);
+    await shot(p, "settings_nano_1366x768");
+    // the backlog notice on the home view
+    await p.click("[data-act=go][data-to=home]").catch(() => {});
+    await p.evaluate((bl) => { const st = window.__state(); st.queue = { current: { id: 3, rec: "2026-11-13_1400_Jour-fixe", title: "Jour fixe", step: "transcribe", step_label: "Transkription", fraction: 0.2, message: "", line: "", steps: ["finalize", "transcribe", "render"], cancel_requested: false }, pending: [{ id: 4, rec: "b", title: "B" }, { id: 5, rec: "c", title: "C" }] };
+      st.throttle = { action: "gentle", override: false, reason: "Teams-Anruf läuft", mode: "auto", resolved: "pause", backlog: "3 Aufnahmen warten, die älteste seit 14 h (Grenze 12 h)", text: "Verarbeitung läuft gedrosselt weiter, obwohl ein Call läuft: 3 Aufnahmen warten" };
+      st.backlog = bl; window.cr.emit("state", JSON.parse(JSON.stringify(st))); }, JSON.parse(JSON.stringify(await p.evaluate(() => window.__FIX.state_backlog))));
+    await p.waitForSelector("[data-testid=backlog]");
+    check((await p.textContent("[data-testid=backlog]")).includes("3 Aufnahmen warten, die älteste seit 14 h"), "Rückstand angezeigt");
+    await p.click("[data-act=process-backlog]");
+    await p.waitForTimeout(150);
+    check((await calls(p)).some(c => c[0] === "process_backlog"), "Jetzt verarbeiten ruft Python");
+    check(p.__errors.length === 0, `Konsole: ${p.__errors.join("; ")}`);
+    await p.context().close();
+  });
+
   await scenario("audio_diagnostics_card", async check => {
     const p = await page(browser, { route: "setup", zoom: 1.5 });
     await p.click("[data-act=diag][data-live='0']");

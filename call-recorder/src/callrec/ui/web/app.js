@@ -335,7 +335,7 @@ function retentionCard() {
 }
 async function loadRetention() { const r = await call("retention_overview"); if (r && !r.error) S.retention = r; }
 function workCard() {
-  const q = S.state.queue || {}, cur = q.current;
+  const q = S.state.queue || {}, cur = q.current, bl = S.state.backlog || {};
   if (!cur && !(q.pending || []).length) return "";
   const pct = cur && cur.fraction >= 0 ? Math.round(cur.fraction * 100) : -1;
   const steps = cur ? cur.steps.filter(s => STEP_NAMES[s]) : [];
@@ -350,6 +350,7 @@ function workCard() {
       ${paused ? h`<div class="banner banner-info" data-testid="paused">${I("clock", "ico-sm")}<div class="bd"><b>${th.text}</b> – geht danach automatisch weiter. So bleibt der Rechner im Gespräch schnell und kühl.</div>${btn("Trotzdem jetzt verarbeiten", { cls: "btn-sm", act: "process-anyway" })}</div>`
         : th.override && th.reason ? h`<p class="caption muted" data-testid="override">${th.text}</p>` : ""}
     </div></div>` : ""}
+    ${bl.show ? h`<div class="card-body"><div class="banner ${bl.over_limit ? "banner-warn" : "banner-info"}" data-testid="backlog">${I("clock", "ico-sm")}<div class="bd"><b>${bl.text}</b>${bl.over_limit ? ` – länger als ${Math.round(bl.limit_h)} h. ${bl.hint || ""}` : ""}${th.backlog && th.action === "gentle" ? h`<br><span class="caption">${th.text}</span>` : ""}</div>${bl.call && !th.override ? btn("Jetzt verarbeiten", { cls: "btn-sm", act: "process-backlog" }) : ""}</div></div>` : ""}
     <div class="card-foot">${cur ? btn(cur.cancel_requested ? "Abbruch angefordert" : "Abbrechen", { cls: "btn-sm", act: "cancel-job", attrs: raw(`data-job="${cur.id}" ${cur.cancel_requested ? "disabled" : ""}`) }) : ""}${(q.pending || []).length ? btn("Wartende entfernen …", { cls: "btn-sm btn-subtle", act: "cancel-pending" }) : ""}<span class="spacer"></span><span class="caption faint">Läuft lokal auf diesem Rechner</span></div></section>`;
 }
 function todayCard() {
@@ -440,7 +441,7 @@ function miniSteps(d) {
   return h`<div class="mini-steps" aria-label="Stand der Aufnahme">${t}${s}${z}${o}</div>`;
 }
 const MORE = [
-  ["retranscribe", "lang", "Neu transkribieren …"], ["assign_event", "calendar", "Termin zuordnen …"], ["participants", "people", "Teilnehmende bearbeiten …"],
+  ["retranscribe", "lang", "Neu transkribieren …"], ["retranscribe_nano", "lang", "Mit Nano neu transkribieren (als neue Version)"], ["assign_event", "calendar", "Termin zuordnen …"], ["participants", "people", "Teilnehmende bearbeiten …"],
   ["rename", "pencil", "Umbenennen …"], "-", ["rerender", "doc", "Transkript neu darstellen"], ["recheck", "fingerprint", "Sprecher neu erkennen …"], ["explain", "info", "Warum (nicht) erkannt? …"], ["diagnostics", "doc", "Diagnose der Sprechererkennung exportieren …"], ["reconstruct", "headset", "Gegenseite fehlt – aus der Mikrofonspur rekonstruieren"],
   ["speaker_limit", "people", "Weitere Sprecher zulassen / begrenzen"], ["reprocess", "refresh", "Komplett neu verarbeiten …"], ["folder", "folder", "Ordner öffnen"], "-",
   ["pin", "lock", "Behalten (nicht automatisch löschen)"], ["delete_audio", "trash", "Nur Audio löschen …"],
@@ -461,7 +462,7 @@ function detailPane() {
   const actions = h`${prim}${second}<button class="btn btn-subtle" data-act="rec-action" ${data({ id: d.id, key: "play" })} ${A.play ? "" : raw("disabled")} title="${(d.disabled_why || {}).play || ""}">${I("play", "ico-sm")}Anhören</button>
     <button class="btn btn-subtle btn-danger" data-act="more" ${data({ key: "delete" })} ${A.delete ? "" : raw("disabled")}>${I("trash", "ico-sm")}Löschen …</button>
     <div class="menu-wrap"><button class="btn btn-subtle" data-act="menu" data-menu="more" aria-haspopup="menu" aria-expanded="${menuOpen}" aria-label="Weitere Aktionen" title="Weitere Aktionen">${I("more")}</button>
-    ${menuOpen ? h`<div class="menu" role="menu">${MORE.map(m => m === "-" ? raw('<div class="sep"></div>') : h`<button role="menuitem" class="${m[0] === "delete" ? "danger" : ""}" data-act="more" ${data({ key: m[0] })} ${A[m[0]] === false ? raw("disabled") : ""} title="${(d.disabled_why || {})[m[0]] || ""}">${I(m[1])}${m[0] === "speaker_limit" ? (d.speaker_limit.lifted ? "Wieder auf Teilnehmende begrenzen" : "Weitere Sprecher zulassen") : m[0] === "pin" && d.pinned ? "Nicht mehr behalten" : m[2]}${m[3] ? h`<span class="hint">${m[3]}</span>` : ""}</button>`)}</div>` : ""}</div>`;
+    ${menuOpen ? h`<div class="menu" role="menu">${MORE.filter(m => m === "-" || m[0] !== "retranscribe_nano" || d.nano_ready).map(m => m === "-" ? raw('<div class="sep"></div>') : h`<button role="menuitem" class="${m[0] === "delete" ? "danger" : ""}" data-act="more" ${data({ key: m[0] })} ${A[m[0]] === false ? raw("disabled") : ""} title="${(d.disabled_why || {})[m[0]] || ""}">${I(m[1])}${m[0] === "speaker_limit" ? (d.speaker_limit.lifted ? "Wieder auf Teilnehmende begrenzen" : "Weitere Sprecher zulassen") : m[0] === "pin" && d.pinned ? "Nicht mehr behalten" : m[2]}${m[3] ? h`<span class="hint">${m[3]}</span>` : ""}</button>`)}</div>` : ""}</div>`;
   const h0 = d.handoff;
   const handoff = !d.has_summary ? "" : h`<div class="handoff ${h0.done && !h0.current ? "changed" : ""}"><span class="ico-wrap">${I(h0.done ? (h0.current ? "check" : "refresh") : "send")}</span>
     <div><div class="strong">${h0.done ? (h0.current ? "An SharePoint übergeben" : "Seit der Übergabe geändert") : "Noch nicht übergeben"}</div><div class="hd">${h0.text.replace(/^SharePoint: /, "")}</div></div><span></span></div>`;
@@ -618,6 +619,24 @@ function extraPanel(key) {
       ${b && !b.done ? h`<div class="bar ${b.fraction === null || b.fraction === undefined ? "indet" : ""}"><i ${b.fraction !== null && b.fraction !== undefined ? data({ w: Math.round(b.fraction * 100) }) : ""}></i></div><p class="caption muted">${b.status}</p>` : ""}
       ${(sp.lines || []).length ? h`<ul class="list-plain">${sp.lines.map(l => h`<li class="caption">${l}</li>`)}</ul>` : ""}
       <p class="help">Misst mit einem Ausschnitt der neuesten Aufnahme, welche Einstellung auf diesem PC am schnellsten ist, und nutzt sie danach automatisch. Dauert einige Minuten; währenddessen nicht aufnehmen.</p>
+    </div></section>`;
+  }
+  if (key === "nano") {
+    const n = st.nano || {}, s = n.status || {}, run = S.nanoRun, busy = !!n.running || (run && !run.done);
+    const ready = s.ready, present = s.state && s.state !== "absent";
+    const cmp = n.compare;
+    return h`<section class="card" data-testid="nano"><div class="card-head"><h2>Versuch: Transcribe 2 Nano</h2><span class="grow"></span><span class="chip ${ready ? "chip-ok" : present ? "chip-warn" : "chip-x"}">${ready ? "eingerichtet" : present ? "nicht bereit" : "nicht eingerichtet"}</span></div><div class="card-body stack-sm">
+      <p class="help">Zweite, schnellere Erkennung von Cohere (offenes Modell, Apache 2.0) – als Versuch neben Whisper. Nichts davon gehört zur normalen Installation; Whisper bleibt der Standard und übernimmt automatisch, wenn Nano bei einer Aufnahme versagt. Glossar und Zusatzkontext wirken bei Nano nicht, die Korrekturliste schon.</p>
+      <p class="muted">${s.text || ""}</p>
+      ${n.last_error ? h`<div class="banner banner-warn">${I("warning")}<div class="bd">Letzter Einrichtungsversuch fehlgeschlagen: ${n.last_error}</div></div>` : ""}
+      ${(n.selftest_lines || []).length ? h`<details class="adv"><summary>${I("right", "ico-sm")}Selbsttest</summary><ul class="list-plain">${n.selftest_lines.map(l => h`<li class="caption">${l}</li>`)}</ul></details>` : ""}
+      ${run && !run.done ? h`<div class="bar ${run.fraction === null || run.fraction === undefined ? "indet" : ""}"><i ${run.fraction !== null && run.fraction !== undefined ? data({ w: Math.round(run.fraction * 100) }) : ""}></i></div><p class="caption muted">${run.status}</p>` : run && run.done ? h`<p class="caption ${run.error ? "" : "muted"}">${run.status}</p>` : ""}
+      <div class="btn-row">${!present ? btn("Versuch: Transcribe 2 Nano einrichten …", { cls: "btn-sm btn-primary", icon: "download", act: "nano", attrs: raw(`data-a="install" ${busy ? "disabled" : ""}`) }) : ""}
+        ${present ? btn("Selbsttest wiederholen", { cls: "btn-sm", act: "nano", attrs: raw(`data-a="selftest" ${busy ? "disabled" : ""}`) }) : ""}
+        ${ready ? btn("Whisper und Nano vergleichen …", { cls: "btn-sm", icon: "refresh", act: "nano", attrs: raw(`data-a="compare" ${busy ? "disabled" : ""}`) }) : ""}
+        ${present ? btn("Versuch entfernen …", { cls: "btn-sm btn-subtle btn-danger", act: "nano", attrs: raw(`data-a="remove" ${busy ? "disabled" : ""}`) }) : ""}</div>
+      ${cmp ? h`<div class="stack-sm" data-testid="nano-compare"><p class="strong">${cmp.verdict}</p><ul class="list-plain">${cmp.lines.slice(2).map(l => h`<li class="caption">${l}</li>`)}</ul>
+        <details class="adv"><summary>${I("right", "ico-sm")}Unterschiede nebeneinander (nur hier angezeigt, nirgends gespeichert)</summary>${cmp.differences.map(dd => h`<p class="caption strong mt-2">${dd.id} (${dd.language || "?"})</p>${dd.rows.length ? h`<table class="diff"><thead><tr><th>Kontext</th><th>Whisper</th><th>Nano</th></tr></thead><tbody>${dd.rows.map(r => h`<tr><td class="muted">… ${r.before}</td><td>${r.whisper || "–"}</td><td>${r.nano || "–"}</td></tr>`)}</tbody></table>` : h`<p class="caption muted">keine Unterschiede</p>`}`)}</details></div>` : ""}
     </div></section>`;
   }
   if (key === "glossary") return h`<section class="card"><div class="setting"><div><div class="t">Glossar und Korrekturliste</div><div class="d">Namen, Firmen und Fachbegriffe helfen der Erkennung; die Korrekturliste ersetzt wiederkehrende Fehler im Transkript.</div></div><div class="ctl">${btn("Glossar bearbeiten …", { act: "textfile", attrs: data({ kind: "glossary" }) })}${btn("Korrekturliste bearbeiten …", { act: "textfile", attrs: data({ kind: "replacements" }) })}</div></div></section>`;
@@ -846,11 +865,13 @@ DLG.event = d => {
     h`${btn("Abbrechen", { act: "dlg-cancel" })}${btn("Zuordnen", { cls: "btn-primary", act: "ev-ok" })}`);
 };
 DLG.retranscribe = d => {
-  const x = d.data, L = d.local; if (!L.lang) { L.lang = "auto"; L.preset = ""; L.profile = ""; }
+  const x = d.data, L = d.local; if (!L.lang) { L.lang = "auto"; L.preset = ""; L.profile = ""; L.engine = ""; }
+  const engs = x.engines || [];
   const profs = [{ key: "", label: "Wie in den Einstellungen", help: "" }, ...(x.profiles || [])];
   return modal(d, h`<h2 id="dlg-t">Neu transkribieren – ${x.title}</h2>`, h`<p class="mb-4">Es entsteht eine neue Transkript-Version; die bisherige bleibt erhalten. Danach wird auch die Zusammenfassung neu erstellt. Manuelle Sprecherzuordnungen bleiben gültig.</p>
     <div class="field"><span class="label" id="rt-l">Sprache des Gesprächs</span><div class="radio-cards" role="radiogroup" aria-labelledby="rt-l">${[["auto", "Automatisch erkennen"], ["de", "Deutsch"], ["en", "Englisch"]].map(([v, t]) => h`<label class="rcard"><input type="radio" name="rt" value="${v}" data-lang="${v}" ${L.lang === v ? raw("checked") : ""}><span class="rt">${t}</span><span></span></label>`)}</div></div>
     <div class="field"><span class="label" id="rt-q">Tempo und Genauigkeit</span><div class="radio-cards" role="radiogroup" aria-labelledby="rt-q">${profs.map(p => h`<label class="rcard"><input type="radio" name="rtq" value="${p.key}" data-prof="${p.key}" ${L.profile === p.key ? raw("checked") : ""}><span class="rt">${p.label}</span><span></span>${p.help ? h`<span class="rd">${p.help}</span>` : ""}</label>`)}</div></div>
+    ${engs.length ? h`<div class="field"><span class="label" id="rt-e">Erkennung</span><div class="radio-cards" role="radiogroup" aria-labelledby="rt-e">${[{ key: "", label: "Wie in den Einstellungen", help: "" }, ...engs].map(e => h`<label class="rcard"><input type="radio" name="rte" value="${e.key}" data-eng="${e.key}" ${L.engine === e.key ? raw("checked") : ""}><span class="rt">${e.label}</span><span></span>${e.help ? h`<span class="rd">${e.help}</span>` : ""}</label>`)}</div></div>` : ""}
     <div class="field"><label class="label" for="rt-p">Preset (optional)</label><select class="select" id="rt-p"><option value="">Aktuelle Einstellungen</option>${x.presets.map(p => h`<option value="${p}" ${L.preset === p ? raw("selected") : ""}>${p}</option>`)}</select></div>`,
     h`${btn("Abbrechen", { act: "dlg-cancel" })}${btn("Neu transkribieren", { cls: "btn-primary", act: "rt-ok" })}`);
 };
@@ -1076,6 +1097,7 @@ HANDLERS.config_changed = async () => { S.calendar = null; if (S.route === "home
 HANDLERS.checks = c => { S.checks = c; S.checksBusy = ""; S.state.setup = { ready: c.ready, text: c.summary, open: c.open }; renderRail(); if (S.route === "setup") renderMain(); };
 HANDLERS.checks_busy = c => { S.checksBusy = c.text; if (S.route === "setup") renderMain(); };
 HANDLERS.download = c => { S.downloads = c.text; if (S.route === "setup") renderMain(); };
+HANDLERS.nano = p => { S.nanoRun = p; if (p.done) { snack(p.status, !!p.error); if (S.settings) { if (p.info) S.settings.nano = p.info; if (p.speed) S.settings.speed = p.speed; } } if (S.route === "settings") renderMain(); };
 HANDLERS.bench = p => { S.bench = p; if (p.done) { snack(p.status, !!p.error); if (p.speed && S.settings) S.settings.speed = p.speed; } if (S.route === "settings") renderMain(); };
 HANDLERS.pull = p => { S.pull = p; if (p.done) { snack(p.status, !!p.error); } if (S.route === "settings") renderMain(); };
 HANDLERS.toast = () => {};
@@ -1145,6 +1167,7 @@ A["more-text"] = () => { S.textLimit += 300; renderMain(); };
 A["rec-action"] = el => { S.menu = ""; act("recording_action", el.dataset.id, el.dataset.key); };
 A["open-root"] = () => act("open_folder");
 A["cancel-job"] = el => act("cancel_processing", el.dataset.job ? Number(el.dataset.job) : null);
+A["process-backlog"] = async () => { const r = await act("process_backlog"); if (r && r.text) snack(r.text); const st = await call("get_state"); if (st && !st.error) HANDLERS.state(st); };
 A["process-anyway"] = async () => { await act("process_anyway"); const st = await call("get_state"); if (st && !st.error) HANDLERS.state(st); };
 A["cancel-pending"] = async () => { if (await confirmLocal("Wartende Verarbeitungen entfernen?", "Diese Verarbeitungen werden nicht mehr ausgeführt. Die Aufnahmen bleiben erhalten.", "Entfernen")) act("cancel_pending"); };
 A.more = async el => {
@@ -1205,6 +1228,14 @@ A.textfile = async el => {
   openDialog({ id: `tf${Date.now()}`, kind: "textfile", data: { ...r, kind, title: kind === "glossary" ? "Glossar" : "Korrekturliste", hint: kind === "glossary" ? "Ein Begriff pro Zeile: Namen, Firmen, Produkte, Fachbegriffe." : "Eine Regel pro Zeile: „falsch => richtig“ oder „re: Ausdruck => Ersatz“." }, local: {} });
 };
 A.whisper = () => loadWhisper(true);
+A.nano = async el => {
+  const a = el.dataset.a, n = (S.settings && S.settings.nano) || {};
+  const ask = { install: ["Transcribe 2 Nano einrichten?", n.plan_text || "", "Einrichten"], remove: ["Versuch entfernen?", "Die Pakete des Versuchs und das Modell werden gelöscht; transkribiert wird wieder nur mit Whisper. Vorhandene Transkript-Versionen bleiben.", "Entfernen"], compare: ["Whisper und Nano vergleichen?", "Beide Erkennungen laufen auf Ausschnitten der neuesten eigenen Aufnahmen (beide Spuren). Dauert einige Minuten und lastet den Prozessor voll aus. Die Texte werden nur hier angezeigt und nirgends gespeichert.", "Vergleichen"] }[a];
+  if (ask && !(await confirmLocal(ask[0], ask[1], ask[2], a === "remove" ? { danger: true } : {}))) return;
+  S.nanoRun = { status: "startet …", fraction: null }; renderMain();
+  const r = await act("nano_experiment", a);
+  if (!r || r.error) { S.nanoRun = null; renderMain(); }
+};
 A.bench = async () => {
   if (!(await confirmLocal("Geschwindigkeit messen?", "Die Messung dauert einige Minuten und lastet den Prozessor voll aus. Währenddessen bitte nicht aufnehmen.", "Messen"))) return;
   S.bench = { status: "Messung startet …", fraction: null }; renderMain();
@@ -1328,7 +1359,7 @@ A["cf-ok"] = el => answer(curDlg(el), { ok: true });
 A["ch-ok"] = el => answer(curDlg(el), { choice: el.dataset.c });
 A["ho-go"] = el => { el.disabled = true; answer(curDlg(el), { action: "go" }); snack("Übergabe läuft …"); };
 A["ev-ok"] = el => { const d = curDlg(el); answer(d, { index: d.local.i, take_title: d.local.take }); };
-A["rt-ok"] = el => { const d = curDlg(el); answer(d, { ok: true, language: d.local.lang, preset: ($("#rt-p") || {}).value || "", profile: d.local.profile || "" }); };
+A["rt-ok"] = el => { const d = curDlg(el); answer(d, { ok: true, language: d.local.lang, preset: ($("#rt-p") || {}).value || "", profile: d.local.profile || "", engine: d.local.engine || "" }); };
 A.up = el => answer(curDlg(el), { choice: el.dataset.c });
 A["rn-ok"] = async el => {
   const d = curDlg(el); const title = $("#rn").value;
@@ -1392,6 +1423,7 @@ document.addEventListener("change", e => {
   if (t.id === "ev-take") { topDialog().local.take = t.checked; return; }
   if (t.dataset.lang) { topDialog().local.lang = t.dataset.lang; return; }
   if (t.dataset.prof !== undefined) { topDialog().local.profile = t.dataset.prof; return; }
+  if (t.dataset.eng !== undefined) { topDialog().local.engine = t.dataset.eng; return; }
   if (t.id === "rt-p") { topDialog().local.preset = t.value; return; }
   if (t.dataset.field) {
     const f = t.dataset.field;

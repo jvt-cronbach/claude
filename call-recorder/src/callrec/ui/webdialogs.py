@@ -280,12 +280,19 @@ class WebDialogPort:
             return None
         return events[idx], res.get("take_title") is not False
 
-    def ask_retranscribe(self, rec: Recording, presets: list[str]) -> tuple[str, str | None, str | None] | None:
+    def ask_retranscribe(self, rec: Recording, presets: list[str]) -> tuple[str, str | None, str | None,
+                                                                           str | None] | None:
+        from callrec.asr import nano
+        from callrec.asr.engines import ENGINE_HELP
+        from callrec.asr.engines import LABELS as ENGINE_LABELS
         from callrec.asr.profiles import DESCRIPTIONS, LABELS, PROFILE_NAMES
 
         profiles = [{"key": k, "label": LABELS[k], "help": DESCRIPTIONS[k]} for k in PROFILE_NAMES]
+        # 0.5: the engine for this run - only while the Transcribe 2 Nano experiment is ready
+        engines = [{"key": k, "label": ENGINE_LABELS[k], "help": ENGINE_HELP[k]} for k in ENGINE_LABELS] \
+            if nano.is_ready() else []
         res = _as_dict(self.broker.ask("retranscribe", {"title": rec.title(), "presets": list(presets),
-                                                        "profiles": profiles}))
+                                                        "profiles": profiles, "engines": engines}))
         if res.get("ok") is not True:
             return None
         lang = res.get("language")
@@ -295,7 +302,10 @@ class WebDialogPort:
             return None
         if profile is not None and profile not in PROFILE_NAMES:
             return None
-        return str(lang), preset, profile
+        engine = res.get("engine") or None
+        if engine is not None and (engine not in ENGINE_LABELS or not engines):
+            return None
+        return str(lang), preset, profile, engine
 
     def ask_update(self, res: Any, busy: str, install_info: dict[str, Any]) -> str | None:
         from callrec.ui.dto import update_data

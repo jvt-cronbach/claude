@@ -101,6 +101,7 @@ class WebCore:
         self._summary_test: tuple[str, bool] | None = None
         self._download_text = ""
         self._bench_running = False
+        self._nano: Any = None  # 0.5: callrec.ui.nanoexp.NanoExperiment (created on first use)
         self.windows: Any = None
         self.on_window_created: list[Callable[[Any], None]] = []
         self.server: Any = None
@@ -307,7 +308,25 @@ class WebCore:
             "remote_allowed": bool(base.summary.allow_remote_endpoint_data_leaves_this_computer),
             "paths": {"presets": str(paths.presets_dir()), "prompts": str(paths.prompts_dir())},
             "speed": self.speed_info(base),
+            "nano": self.nano_experiment().info(),
         }
+
+    def nano_experiment(self) -> Any:
+        """0.5: the Transcribe 2 Nano experiment of the settings page (progress as ``nano`` events)."""
+        if self._nano is None:
+            from callrec.ui.nanoexp import NanoExperiment
+
+            def report(d: dict[str, Any]) -> None:
+                if d.get("done"):
+                    d = {**d, "info": self._nano.info() if self._nano is not None else {},
+                         "speed": self.speed_info()}
+                self.events.emit("nano", d)
+
+            self._nano = NanoExperiment(lambda: load_config(preset=""), report,
+                                        on_removed=lambda: self.loop.call(self.actions.apply_saved_config),
+                                        busy=lambda: "Gerade wird aufgenommen – bitte danach." if
+                                        self.controller.is_recording else "")
+        return self._nano
 
     def device_names(self, max_age_s: float = 30.0) -> tuple[list[str], list[str]]:
         """Endpoint friendly names for the settings (no PortAudio; cached for one settings visit)."""
@@ -844,6 +863,8 @@ def _boot(core: WebCore, start_minimized: bool) -> None:
     if sys.platform == "win32":
         core.detection.apply_config()  # mode "off" (or enabled = false): no thread at all
     core.housekeeping = Housekeeping(controller, queue, ui.notify, core.detection)
+    core.housekeeping.install_backlog()  # 0.5: backlog limit, retention rule, daily notice
+    core.housekeeping.on_backlog = lambda d: _show_backlog(ui, d)
     actions.housekeeping = core.housekeeping
     core.housekeeping.start_orphan_check()
 
@@ -1006,3 +1027,10 @@ def _process_anyway() -> None:
     from callrec.throttle import set_override
 
     set_override(True)
+
+
+def _show_backlog(ui: Any, notice: dict[str, Any]) -> None:
+    """0.5: the backlog in the tray (tooltip and „Jetzt verarbeiten“)."""
+    tray = getattr(ui, "tray", None)
+    if tray is not None and hasattr(tray, "set_backlog"):
+        tray.set_backlog(str(notice.get("text") or "") if notice.get("show") else "")

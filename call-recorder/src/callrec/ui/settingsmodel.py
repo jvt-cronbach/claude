@@ -152,6 +152,11 @@ PAGES: tuple[Page, ...] = (
         Field("transcription", "profile", "Tempo und Genauigkeit", "Gilt für neue Aufnahmen; „Neu transkribieren“ "
               "fragt je Aufnahme. Den größten Gewinn bringt ohnehin die Nutzung aller Kerne – sie gilt für jedes Profil.",
               "radio", tuple((k, f"{PROFILE_LABELS[k]} – {PROFILE_DESCRIPTIONS[k]}") for k in PROFILE_CHOICES)),
+        Field("transcription", "engine", "Erkennung", "Whisper ist der Standard. „Transcribe 2 Nano (Versuch)“ "
+              "lässt sich erst wählen, wenn der Versuch unten eingerichtet ist und sein Selbsttest bestanden hat; "
+              "schlägt Nano bei einer Aufnahme fehl, transkribiert Whisper. Glossar und Zusatzkontext wirken bei "
+              "Nano nicht (die Korrekturliste schon).", "select",
+              _c(("whisper", "Whisper (Standard)"), ("nano", "Transcribe 2 Nano (Versuch)"))),
         Field("transcription", "model", "Whisper-Modell", "Auf einem PC ohne NVIDIA-GPU ist large-v3-turbo die beste "
               "Wahl; kleinere Modelle sind schneller, machen aber spürbar mehr Fehler.", "select",
               tuple((m, WHISPER_MODEL_LABELS[m]) for m in WHISPER_MODELS)),
@@ -170,6 +175,10 @@ PAGES: tuple[Page, ...] = (
                  ("pause", "Anhalten – weiter, sobald das Gespräch vorbei ist"),
                  ("gentle", "Sparmodus – eine Spur, niedrigste Priorität, Windows-Effizienzmodus"),
                  ("reduce", "Halbe Kraft – etwa die Hälfte der Kerne (wie bis 0.4.3)"))),
+        Field("processing", "backlog_max_wait_hours", "Rückstand begrenzen: nach … Stunden auch während eines Calls "
+              "weiterrechnen", "Wartet die älteste noch nicht verarbeitete Aufnahme länger, wird bei „Automatisch“ "
+              "auch während eines Calls im Sparmodus weitergerechnet, bis der Rückstand wieder darunter liegt "
+              "(0 = aus). Eine Aufnahme kurz vor dem automatischen Löschen wird in jedem Fall verarbeitet."),
         Field("processing", "unload_after_minutes", "Pausierte Verarbeitung nach … Minuten aus dem Speicher nehmen",
               "Gibt etwa 1,6 GB frei; nach dem Call geht es an derselben Stelle weiter (0 = nie).", adv=True),
         Field("processing", "parallel_diarization", "Sprechertrennung gleichzeitig mit der Transkription", "„Automatisch“: "
@@ -186,7 +195,7 @@ PAGES: tuple[Page, ...] = (
         Field("transcription", "vad_speech_pad_ms", "VAD-Polster (ms, nur bei „Eigene Einstellungen“)", adv=True),
         Field("transcription", "hallucination_silence_threshold", "Halluzinationsschutz in Pausen (s, 0 = aus)", adv=True),
         Field("transcription", "condition_on_previous_text", "Vorherigen Text als Kontext", adv=True),
-    ), ("speed", "glossary", "models")),
+    ), ("speed", "nano", "glossary", "models")),
     Page("language", "Sprache & Qualität", "Bei Sprache „auto“ wird je Aufnahme an mehreren Stellen beider Spuren "
          "gemessen; die erste Sprache der Liste gilt, solange keine andere eindeutig erkannt wird.", (
         Field("transcription", "language_candidates", "Mögliche Sprachen", "Kommas; die erste gilt bei Zweifel.", "list"),
@@ -376,6 +385,11 @@ def apply_patch(base: Config, patch: dict[str, Any]) -> Config:
                 raise ConfigError(f"{f.label}: ungültige Auswahl")
         data[f.section][f.key] = val
     cfg = config_from_dict(data)
+    from callrec.asr import nano
+
+    why = nano.engine_choice_error(base.transcription.engine, cfg.transcription.engine)
+    if why:
+        raise ConfigError(why)
     from callrec.hotkey import parse_hotkey
 
     parse_hotkey(cfg.hotkey.toggle)  # HotkeyError for an invalid shortcut

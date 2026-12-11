@@ -84,6 +84,10 @@ class TranscriptionConfig:
     # ("eigene" = the individual values below: beam_size, temperature_fallback, vad_*,
     # language_detection_windows; a named profile replaces exactly those)
     profile: str = "ausgewogen"
+    # 0.5: recognition engine - "whisper" (default) or "nano" (experiment Cohere Transcribe 2 Nano; only after
+    # "Versuch: Transcribe 2 Nano einrichten" and a passed self-test, see callrec.asr.nano). Never chosen
+    # automatically; if it fails, the recording is transcribed with Whisper.
+    engine: str = "whisper"
     # CPU threads for Whisper in total (0 = automatic: physical cores, fewer while a recording or a
     # Teams call is running) and parallel lanes (0 = automatic: 2 from 4 cores, or what
     # "callrec benchmark" measured as fastest on this PC)
@@ -280,6 +284,10 @@ class ProcessingConfig:
     during_call: str = "auto"
     # a worker paused this long is ended (frees ~1.6 GB); it continues after the call where it stopped
     unload_after_minutes: float = 15.0
+    # 0.5: backlog limit - once the oldest recording waiting for processing has waited this long (hours), it
+    # is processed during calls in the gentle mode instead of pausing ("auto" mode; 0 = off). A recording
+    # close to the retention age is processed during calls in any mode (see callrec.backlog).
+    backlog_max_wait_hours: float = 12.0
     # speaker separation at the same time as the transcription (in its own process, 2 threads):
     # "auto" = when the benchmark measured it to be faster, without benchmark from 6 physical cores
     parallel_diarization: str = "auto"
@@ -461,6 +469,10 @@ class Config:
             raise ConfigError("processing.during_call muss 'auto', 'pause', 'gentle' oder 'reduce' sein")
         if self.processing.unload_after_minutes < 0:
             raise ConfigError("processing.unload_after_minutes darf nicht negativ sein")
+        if not 0 <= self.processing.backlog_max_wait_hours <= 24 * 30:
+            raise ConfigError("processing.backlog_max_wait_hours muss zwischen 0 (aus) und 720 liegen")
+        if self.transcription.engine not in ("whisper", "nano"):
+            raise ConfigError("transcription.engine muss 'whisper' oder 'nano' sein")
         if self.processing.parallel_diarization not in ("auto", "on", "off"):
             raise ConfigError("processing.parallel_diarization muss 'auto', 'on' oder 'off' sein")
         if self.transcription.beam_size < 1:
@@ -1054,6 +1066,9 @@ multilingual = false
 # Tempo gegen Genauigkeit: "schnell", "ausgewogen" (empfohlen), "genau" (wie bis 0.3) oder "eigene"
 # (dann gelten beam_size, temperature_fallback, vad_* und language_detection_windows unten)
 profile = "ausgewogen"
+# Erkennung: "whisper" (Standard) oder "nano" = Versuch Transcribe 2 Nano (erst nach "Versuch: Transcribe 2
+# Nano einrichten" in den Einstellungen bzw. "callrec asr install nano"; schlägt Nano fehl, übernimmt Whisper)
+engine = "whisper"
 # Rechen-Threads für Whisper insgesamt (0 = automatisch: alle physischen Kerne, während einer Aufnahme
 # oder eines Teams-Anrufs etwa die Hälfte) und parallele Spuren (0 = automatisch bzw. Messung von
 # "callrec benchmark")
@@ -1251,6 +1266,10 @@ during_call = "auto"
 # ein so lange pausierter Arbeitsprozess wird beendet (gibt ~1,6 GB frei) und macht nach dem Call
 # an derselben Stelle weiter (Minuten, 0 = nie)
 unload_after_minutes = 15
+# Rückstand begrenzen: wartet die älteste noch nicht verarbeitete Aufnahme länger als so viele Stunden,
+# wird bei "auto" auch während eines Calls im Sparmodus weitergerechnet (0 = aus). Eine Aufnahme kurz vor
+# dem automatischen Löschen wird in jedem Fall weiterverarbeitet.
+backlog_max_wait_hours = 12
 # Sprechertrennung gleichzeitig mit der Transkription: "auto" (nach Messung bzw. ab 6 Kernen), "on", "off"
 parallel_diarization = "auto"
 

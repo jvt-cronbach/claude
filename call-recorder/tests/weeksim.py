@@ -15,6 +15,12 @@ closed (sleep: nothing runs) - in the worst variant right after the last call. W
 Costs on the user's Ryzen 7 7735U (``rtf``): transcription ~0.3 x call duration at full speed (two lanes),
 ~0.6 x in the gentle mode, speaker separation ~0.06 x, the rest ~1 min, loading the model 0.5 min per worker
 start. ``python -m tests.weeksim`` prints the numbers.
+
+0.5: the backlog limit (``processing.backlog_max_wait_hours``, :mod:`callrec.backlog`) runs through the real
+:func:`callrec.throttle.current` with the simulation's queue as the backlog source (waiting time since the end
+of a recording, retention urgency from its start), and the queue puts urgent recordings first as
+:class:`callrec.jobs.ProcessingQueue` does with :class:`callrec.backlog.BacklogMonitor`. Every variant is
+reported with the limit off (0.4.4) and on (12 h).
 """
 
 from __future__ import annotations
@@ -62,9 +68,13 @@ class Job:
 
 def week(seed: int = 0, *, lid_after_last_call: bool = False, stuck_from: float | None = None,
          mode: str = "auto", unload_after_s: float = 900.0, rtf: float = 0.3, days: int = 7,
-         detection: bool = True) -> dict[str, Any]:
+         detection: bool = True, backlog_limit_h: float = 0.0, retention_days: float = 7.0,
+         gentle_speed: float = 0.5, retention_rule: bool = True) -> dict[str, Any]:
     """Simulate ``days`` days. ``stuck_from``: from this time on Teams keeps an active microphone session
-    without a call (a meeting window left open) - for the rest of the week."""
+    without a call (a meeting window left open) - for the rest of the week. ``backlog_limit_h`` (0 = off, as up
+    to 0.4.4): the backlog limit of 0.5. ``gentle_speed``: speed of the one lane in the gentle mode relative to a
+    full-speed lane (0.5 = ~1/4 of the PC, 2 of 8 cores). ``retention_rule`` False: no recording is urgent (0.4.4)."""
+    from callrec.backlog import URGENT_MARGIN_S
     rng = random.Random(seed)
     calls: list[tuple[float, float]] = []
     awake: list[tuple[float, float]] = []
@@ -96,6 +106,22 @@ def week(seed: int = 0, *, lid_after_last_call: bool = False, stuck_from: float 
     cur: Job | None = None
     max_backlog = 0
     paused_min = 0.0
+    gentle_min = 0.0  # computing during a call in the gentle mode
+    max_wait = 0.0
+    retention_s = retention_days * DAY
+
+    def urgent(j: Job, now: float) -> bool:
+        return retention_rule and now - j.rec.start >= retention_s - URGENT_MARGIN_S
+
+    def backlog() -> th.Backlog:
+        jobs = ([cur] if cur is not None else []) + queue
+        if not jobs:
+            return th.Backlog()
+        now = clock[0]
+        return th.Backlog(len(jobs), max(now - j.rec.end for j in jobs), sum(1 for j in jobs if urgent(j, now)))
+
+    th.set_backlog_source(backlog)
+    th.set_backlog_limit(backlog_limit_h)
 
     def is_awake(now: float) -> bool:
         return any(a <= now < b for a, b in awake)
@@ -120,11 +146,16 @@ def week(seed: int = 0, *, lid_after_last_call: bool = False, stuck_from: float 
                     speech = r.dur * 0.7
                     queue.append(Job(r, [speech * rtf / 6.0] * 6, r.dur * 0.06))
             max_backlog = max(max_backlog, len(queue) + (1 if cur is not None else 0))
+            waiting = ([cur] if cur is not None else []) + queue
+            if waiting:
+                max_wait = max(max_wait, max(now - j.rec.end for j in waiting))
             if not is_awake(now):
                 now += TICK
                 continue
             if cur is None and queue:
-                cur = queue.pop(0)
+                first = next((j for j in queue if urgent(j, now)), queue[0])  # urgent first, else FIFO
+                queue.remove(first)
+                cur = first
             if cur is not None:
                 t = current(mode)
                 work = TICK
@@ -159,7 +190,9 @@ def week(seed: int = 0, *, lid_after_last_call: bool = False, stuck_from: float 
                         paused_min += TICK / 60
                         now += TICK
                         continue
-                    speed = 0.5 if t.action == th.GENTLE else 1.0
+                    speed = gentle_speed if t.action == th.GENTLE else 1.0
+                    if t.action == th.GENTLE:
+                        gentle_min += TICK / 60
                     if cur.load_left > 0:
                         cur.load_left -= work
                         now += TICK
@@ -193,35 +226,74 @@ def week(seed: int = 0, *, lid_after_last_call: bool = False, stuck_from: float 
         threads._clock = __import__("time").monotonic  # noqa: SLF001
         threads.set_recording_active(False)
         threads.set_call_active(False)
+        th.set_backlog_source(None)
+        th.set_backlog_limit(12.0)
     delays = [(r.done_at - r.end) if r.done_at is not None else None for r in recs]
     never = [r.idx for r in recs if r.done_at is None]
     done = [d for d in delays if d is not None]
     retention_risk = [r.idx for r in recs if r.done_at is None or r.done_at - r.start > 7 * DAY]
+    awake_delays = [d - _asleep_between(awake, r.end, r.done_at) for r, d in zip(recs, delays, strict=True)
+                    if d is not None and r.done_at is not None]
     return {"calls": len(recs), "never": never, "worst_delay_h": max(done) / 3600 if done else None,
             "median_delay_h": sorted(done)[len(done) // 2] / 3600 if done else None, "max_backlog": max_backlog,
             "unloads": sum(r.unloads for r in recs), "lost_min": sum(r.restarts_lost_s for r in recs) / 60,
-            "retention_risk": retention_risk, "paused_h": paused_min / 60}
+            "retention_risk": retention_risk, "paused_h": paused_min / 60, "gentle_h": gentle_min / 60,
+            "worst_awake_delay_h": max(awake_delays) / 3600 if awake_delays else None,
+            "max_wait_h": max_wait / 3600, "timeline": [(r.start, r.end, r.done_at) for r in recs]}
+
+
+def _asleep_between(awake: list[tuple[float, float]], a: float, b: float) -> float:
+    """Seconds between ``a`` and ``b`` in which the laptop slept (lid closed): no limit can help there."""
+    total = b - a
+    up = sum(max(0.0, min(b, e) - max(a, s)) for s, e in awake)
+    return max(0.0, total - up)
+
+
+VARIANTS: list[tuple[str, dict[str, Any]]] = [
+    ("normal evenings", {}),
+    ("lid closed right after the last call", {"lid_after_last_call": True}),
+    ("lid closed at once, slow PC (rtf 0.6)", {"lid_after_last_call": True, "rtf": 0.6}),
+    ("lid closed at once, gentle mode only half as fast", {"lid_after_last_call": True, "gentle_speed": 0.25}),
+    ("Teams keeps the mic open from Wednesday 14:00", {"stuck_from": 2 * DAY + 14 * 3600}),
+    ("lid closed at once + Teams keeps the mic open from Wednesday", {"lid_after_last_call": True,
+                                                                     "stuck_from": 2 * DAY + 14 * 3600}),
+    ("two weeks, lid closed at once, Teams keeps the mic open from day 3, mode 'pause'",
+     {"days": 14, "lid_after_last_call": True, "stuck_from": 2 * DAY, "mode": "pause"}),
+    ("two weeks, lid closed at once, PC twice as slow (rtf 0.6), mode 'pause'",
+     {"days": 14, "lid_after_last_call": True, "rtf": 0.6, "mode": "pause"}),
+    ("detection off (only recordings count)", {"detection": False}),
+    ("unload never (0)", {"unload_after_s": 0.0}),
+]
+
+
+def summary(rs: list[dict[str, Any]]) -> dict[str, Any]:
+    n = len(rs)
+    return {"worst_h": max((r["worst_delay_h"] or 0) for r in rs),
+            "median_h": sorted(r["median_delay_h"] or 0 for r in rs)[n // 2],
+            "worst_awake_h": max((r["worst_awake_delay_h"] or 0) for r in rs),
+            "max_backlog": max(r["max_backlog"] for r in rs), "never": sum(len(r["never"]) for r in rs),
+            "retention_risk": sum(len(r["retention_risk"]) for r in rs),
+            "gentle_h": sum(r["gentle_h"] for r in rs) / n, "unloads": sum(r["unloads"] for r in rs) / n,
+            "calls": (min(r["calls"] for r in rs), max(r["calls"] for r in rs))}
+
+
+SETTINGS: list[tuple[str, dict[str, Any]]] = [
+    ("0.4.4", {"backlog_limit_h": 0.0, "retention_rule": False}),
+    ("retention rule", {"backlog_limit_h": 0.0}),
+    ("0.5: limit 12 h", {"backlog_limit_h": 12.0}),
+]
 
 
 def report(n: int = 20) -> list[str]:
     out = []
-    variants: list[tuple[str, dict[str, Any]]] = [
-        ("normal evenings", {}),
-        ("lid closed right after the last call", {"lid_after_last_call": True}),
-        ("lid closed at once, slow PC (rtf 0.6)", {"lid_after_last_call": True, "rtf": 0.6}),
-        ("Teams keeps the mic open from Wednesday 14:00", {"stuck_from": 2 * DAY + 14 * 3600}),
-        ("detection off (only recordings count)", {"detection": False}),
-        ("unload never (0)", {"unload_after_s": 0.0}),
-    ]
-    for label, kw in variants:
-        rs = [week(seed, **kw) for seed in range(n)]
-        worst = max((r["worst_delay_h"] or 0) for r in rs)
-        med = sorted(r["median_delay_h"] or 0 for r in rs)[n // 2]
-        never = sum(len(r["never"]) for r in rs)
-        out.append(f"{label}: calls/week {min(r['calls'] for r in rs)}-{max(r['calls'] for r in rs)}, "
-                   f"worst delay {worst:.1f} h, median {med:.1f} h, max backlog {max(r['max_backlog'] for r in rs)}, "
-                   f"never processed {never}, workers ended {sum(r['unloads'] for r in rs) / n:.1f}/week "
-                   f"(lost {sum(r['lost_min'] for r in rs) / n:.0f} min/week)")
+    for label, kw in VARIANTS:
+        out.append(f"{label}:")
+        for name, setting in SETTINGS:
+            s = summary([week(seed, **setting, **kw) for seed in range(n)])
+            out.append(f"  {name:18} worst delay {s['worst_h']:5.1f} h (awake time {s['worst_awake_h']:4.1f} h), "
+                       f"median {s['median_h']:4.1f} h, max backlog {s['max_backlog']:2d}, never {s['never']}, "
+                       f"past retention {s['retention_risk']}, gentle during calls {s['gentle_h']:4.1f} h/week, "
+                       f"workers ended {s['unloads']:.1f}/week")
     return out
 
 

@@ -36,7 +36,7 @@ ROLE_ENV, PARENT_ENV, INSTALL_ENV, HEARTBEAT_ENV = ("CALLREC_CHILD_ROLE", "CALLR
                                                      "CALLREC_HEARTBEAT_S")
 ROLES = ("transcription", "speakers", "benchmark", "download", "update")
 ROLE_TEXT = {"transcription": "Transkription", "speakers": "Sprechertrennung", "benchmark": "Geschwindigkeitsmessung",
-             "download": "Modell-Download", "update": "Update-Helfer"}
+             "download": "Modell-Download", "update": "Update-Helfer", "experiment": "Versuch Transcribe 2 Nano"}
 WORKER_MODULES = ("callrec.asr.worker", "callrec.speakers.worker")
 HEARTBEAT_S = 30.0
 UPDATE_MAX_AGE_S = 6 * 3600.0  # the update helper outlives the app on purpose; only a hung one is ended
@@ -62,8 +62,10 @@ def child_env(role: str, base: dict[str, str] | None = None, heartbeat: bool = F
 
 def role_for(cmd: list[str]) -> str:
     joined = " ".join(cmd)
-    if "--benchmark" in cmd:
+    if "--benchmark" in cmd or "--benchmark-engines" in cmd:
         return "benchmark"
+    if "--nano-selftest" in cmd or "--nano-download" in cmd or "--nano-references" in cmd:
+        return "experiment"
     if "--download-only" in cmd:
         return "download"
     if "callrec.speakers.worker" in joined:

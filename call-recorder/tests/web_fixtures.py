@@ -199,6 +199,23 @@ def build(root: Path) -> dict[str, Any]:
                        "speed": {"plan": "Whisper rechnet mit 2 parallelen Spuren à 4 Threads (automatisch, 8 physische Kerne).",
                                  "lines": ["Noch nicht gemessen."], "power": "Akkubetrieb – Windows drosselt den Prozessor.",
                                  "measured": False, "running": False}}
+    from callrec.asr import nano as _nano
+
+    # 0.5: the Transcribe 2 Nano card (not set up yet) and after the set-up with a comparison
+    out["settings"]["nano"] = {"status": _nano.Status("absent", "Nicht eingerichtet.").to_dict(),
+                               "plan_text": _nano.plan_text(), "running": "", "selftest_lines": [], "engine": "whisper"}
+    out["nano_ready"] = {**out["settings"]["nano"],
+                         "status": _nano.Status("ready", "Eingerichtet. Selbsttest bestanden (Echtzeitfaktor 0,07).",
+                                                "C:\\models\\nano").to_dict(),
+                         "selftest_lines": ["ok: Modell laden – 6,1 s", "ok: de_de-1756: stimmt mit Whisper überein – 94 % gleiche Wörter"],
+                         "compare": {"verdict": "Nano ist auf diesem PC 6,2-mal schneller; 93 % gleiche Wörter; Abweichungen vor allem bei Namen und großgeschriebenen Wörtern.",
+                                     "lines": ["Vergleich …", "Nano ist …", "  Whisper: Echtzeitfaktor 0,31", "  Nano: Echtzeitfaktor 0,05"],
+                                     "differences": [{"id": "0-mic", "track": "mic", "language": "de",
+                                                      "rows": [{"before": "Termin mit Herrn", "whisper": "Krämer", "nano": "Kremer", "after": "am Montag"},
+                                                               {"before": "das", "whisper": HOSTILE, "nano": "", "after": "x"}]}]}}
+    out["state_backlog"] = {"action": "gentle", "text": "3 Aufnahmen warten, die älteste seit 14 h", "waiting": 3,
+                            "oldest_wait_s": 50400, "urgent": 0, "over_limit": True, "limit_h": 12.0, "show": True,
+                            "call": True, "hint": "Sie werden jetzt auch während Calls im Sparmodus verarbeitet."}
     from callrec.asr.profiles import DESCRIPTIONS, LABELS, PROFILE_NAMES
 
     out["retranscribe"] = {"title": "Jour fixe", "presets": ["Schnell"],

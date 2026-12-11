@@ -54,6 +54,35 @@ class Housekeeping:
         self._ticks = 0
         self._idle_before = False
         self._reaped_notified = False
+        self.backlog: Any = None  # 0.5: callrec.backlog.BacklogMonitor once installed (the running app)
+        self.daily_notice: Any = None
+        self.on_backlog: Callable[[dict[str, Any]], None] | None = None  # tray tooltip/menu
+
+    def install_backlog(self) -> Any:
+        """0.5: the backlog of the queue goes to the throttle (limit, retention rule), the queue order and the
+        daily notice. Only the running app calls this (it registers module-wide state)."""
+        from callrec.backlog import BacklogMonitor, DailyNotice
+
+        self.backlog = BacklogMonitor(self.queue, lambda: getattr(self.controller, "cfg", None))
+        self.backlog.install()
+        self.daily_notice = DailyNotice()
+        return self.backlog
+
+    def backlog_tick(self) -> None:
+        if self.backlog is None:
+            return
+        from callrec import throttle
+
+        cfg = getattr(self.controller, "cfg", None)
+        proc = getattr(cfg, "processing", None)
+        throttle.set_backlog_limit(float(getattr(proc, "backlog_max_wait_hours", 12.0)))  # settings may change
+        b = self.backlog.state()
+        if self.on_backlog is not None:
+            from callrec.backlog import notice
+
+            self.on_backlog(notice(b, throttle.backlog_limit_s()))
+        if self.daily_notice is not None:
+            self.daily_notice.check(b, throttle.backlog_limit_s(), self.notify, str(getattr(proc, "during_call", "auto")))
 
     def start_orphan_check(self) -> None:
         def work() -> None:
@@ -89,6 +118,10 @@ class Housekeeping:
                                 "wurde(n) beendet (Details im Protokoll).")
             except Exception:
                 log.exception("Prüfung der Arbeitsprozesse fehlgeschlagen")
+        try:
+            self.backlog_tick()
+        except Exception:
+            log.exception("Rückstandsprüfung fehlgeschlagen")
         if self.write_status_enabled:
             self.write_status()
 
@@ -110,6 +143,7 @@ class Housekeeping:
             "at_epoch": time.time(),
             "loops": self._loops(),
             "throttle": self._throttle(),
+            "backlog": self.backlog.state().to_dict() if self.backlog is not None else {},
         }
 
     @staticmethod

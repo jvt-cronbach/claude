@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import logging
 import queue
 import threading
@@ -406,6 +407,7 @@ class SettingsDialog:
 
         rows = [
             ("Tempo und Genauigkeit (schnell, ausgewogen, genau, eigene):", "profile", list(PROFILE_CHOICES)),
+            ("Erkennung (whisper = Standard, nano = Versuch Transcribe 2 Nano):", "engine", ["whisper", "nano"]),
             ("Whisper-Modell:", "model", WHISPER_MODELS),
             ("Sprache (auto = je Aufnahme erkennen; de/en = erzwingen):", "language", ["auto", "de", "en"]),
             ("Rechenwerk:", "device", ["auto", "cuda", "cpu"]),
@@ -434,7 +436,9 @@ class SettingsDialog:
                    "processing", "during_call", ["auto", "pause", "gentle", "reduce"])
         self.field(t, n + 1, "Sprechertrennung gleichzeitig (auto, on, off):", "processing", "parallel_diarization",
                    ["auto", "on", "off"])
-        rows = rows + [("", "", None), ("", "", None)]
+        self.field(t, n + 2, "Rückstand begrenzen: nach … Stunden auch während eines Calls im Sparmodus "
+                   "weiterrechnen (0 = aus):", "processing", "backlog_max_wait_hours")
+        rows = rows + [("", "", None), ("", "", None), ("", "", None)]
         bar = ttk.Frame(t)
         bar.grid(row=len(rows), column=0, columnspan=3, sticky="w", **PAD)
         ttk.Button(bar, text="Glossar bearbeiten …", command=lambda: edit_text_file(
@@ -451,7 +455,8 @@ class SettingsDialog:
                   "Der Echtzeitfaktor jeder Transkription steht in meta.json und im Protokoll.",
                   wraplength=520, foreground="#555").grid(row=len(rows) + 2, column=0, columnspan=3, sticky="w", **PAD)
         self._speed_panel(t, len(rows) + 3)
-        self._installed_models(t, len(rows) + 4)
+        self._nano_panel(t, len(rows) + 4)
+        self._installed_models(t, len(rows) + 5)
         self._gpu: Any = None
         for key in ("model", "device", "compute_type"):
             var = self.vars.get(("transcription", key))
@@ -508,6 +513,87 @@ class SettingsDialog:
             row=0, column=0, sticky="w", **PAD)
         self.bench_btn = ttk.Button(f, text="Geschwindigkeit messen", command=self.run_benchmark)
         self.bench_btn.grid(row=0, column=1, sticky="ne", **PAD)
+
+    def _nano_panel(self, tab: ttk.Frame, row: int) -> None:
+        """0.5: „Versuch: Transcribe 2 Nano“ - set up, self-test, compare, remove (callrec.ui.nanoexp)."""
+        from callrec.ui.nanoexp import NanoExperiment
+
+        f = ttk.LabelFrame(tab, text="Versuch: Transcribe 2 Nano")
+        f.grid(row=row, column=0, columnspan=3, sticky="we", padx=6, pady=6)
+        f.columnconfigure(0, weight=1)
+        self.nano_var = tk.StringVar(value="")
+        ttk.Label(f, textvariable=self.nano_var, wraplength=560, foreground="#555", justify="left").grid(
+            row=0, column=0, sticky="w", **PAD)
+        bar = ttk.Frame(f)
+        bar.grid(row=1, column=0, sticky="w", **PAD)
+        self.nano_btns: dict[str, ttk.Button] = {}
+        for key, text in (("install", "Versuch: Transcribe 2 Nano einrichten …"), ("selftest", "Selbsttest wiederholen"),
+                          ("compare", "Whisper und Nano vergleichen …"), ("diff", "Unterschiede anzeigen …"),
+                          ("remove", "Versuch entfernen …")):
+            b = ttk.Button(bar, text=text, command=functools.partial(self.nano_action, key))
+            b.pack(side="left", padx=2)
+            self.nano_btns[key] = b
+
+        def report(d: dict[str, Any]) -> None:
+            self._q.put(lambda: self._nano_progress(d))
+
+        self.nano_exp = NanoExperiment(lambda: self.cfg, report)
+        self._nano_show()
+
+    def _nano_show(self, extra: str = "") -> None:
+        info = self.nano_exp.info()
+        st = info["status"]
+        lines = [f"Status: {st['text']}", *info.get("selftest_lines", [])]
+        if info.get("last_error"):
+            lines.append(f"Letzter Einrichtungsversuch fehlgeschlagen: {info['last_error']}")
+        if info.get("compare"):
+            lines += info["compare"]["lines"]
+        lines.append("Whisper bleibt der Standard; Nano wird nie automatisch gewählt. Versagt Nano bei einer Aufnahme, "
+                     "transkribiert Whisper. Glossar und Zusatzkontext wirken bei Nano nicht (die Korrekturliste schon).")
+        if extra:
+            lines.insert(0, extra)
+        self.nano_var.set("\n".join(lines))
+        present, ready = st["state"] != "absent", bool(st["ready"])
+        running = bool(info.get("running"))
+        show = {"install": not present, "selftest": present, "compare": ready, "diff": bool(info.get("compare")),
+                "remove": present}
+        for key, b in self.nano_btns.items():
+            b.state(["!disabled"] if show[key] and not running else ["disabled"])
+
+    def _nano_progress(self, d: dict[str, Any]) -> None:
+        if d.get("done"):
+            self._nano_show(str(d.get("status") or ""))
+            return
+        frac = d.get("fraction")
+        self.nano_var.set(f"{d.get('status', '')}" + (f" ({int(frac * 100)} %)" if isinstance(frac, float) else ""))
+        for b in self.nano_btns.values():
+            b.state(["disabled"])
+
+    def nano_action(self, key: str) -> None:
+        from callrec.asr import nano
+
+        if key == "diff":
+            cmp = self.nano_exp.last_compare or {}
+            from callrec.asr.benchmark import difference_lines
+
+            win = tk.Toplevel(self.win)
+            win.title("Whisper und Nano – Unterschiede (nur hier angezeigt)")
+            txt = tk.Text(win, wrap="word", width=110, height=30)
+            txt.pack(fill="both", expand=True)
+            txt.insert("1.0", "\n".join(difference_lines(cmp, limit=40)) or "Keine Unterschiede.")
+            txt.configure(state="disabled")
+            return
+        questions = {"install": nano.plan_text() + "\n\nJetzt einrichten?",
+                     "remove": "Die Pakete des Versuchs und das Modell werden gelöscht; transkribiert wird wieder nur "
+                               "mit Whisper. Vorhandene Transkript-Versionen bleiben. Entfernen?",
+                     "compare": "Beide Erkennungen laufen auf Ausschnitten der neuesten eigenen Aufnahmen (beide "
+                                "Spuren). Dauert einige Minuten und lastet den Prozessor voll aus. Die Texte werden "
+                                "nur hier angezeigt und nirgends gespeichert. Vergleichen?"}
+        if key in questions and not messagebox.askyesno("Versuch: Transcribe 2 Nano", questions[key], parent=self.win):
+            return
+        res = self.nano_exp.start(key)
+        if res.get("error"):
+            messagebox.showerror("Versuch: Transcribe 2 Nano", str(res["error"]), parent=self.win)
 
     def run_benchmark(self) -> None:
         from tkinter import messagebox
@@ -903,6 +989,11 @@ class SettingsDialog:
         try:
             cfg = self.collect()
             parse_hotkey(cfg.hotkey.toggle)
+            from callrec.asr import nano
+
+            why = nano.engine_choice_error(self.cfg.transcription.engine, cfg.transcription.engine)
+            if why:
+                raise ConfigError(why)
         except (ConfigError, HotkeyError) as exc:
             messagebox.showerror("Ungültige Einstellung", str(exc), parent=self.win)
             return

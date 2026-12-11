@@ -27,6 +27,19 @@ A pause that only the call detection holds (Teams has an active microphone sessi
 most :data:`CALL_PAUSE_MAX_S`; after that the processing continues in the gentle mode. A Teams that keeps the
 microphone open without a call (a meeting window left open, a Teams bug) would otherwise hold back every
 recording for good - nothing in the queue would ever be processed.
+
+Backlog limit (0.5, ``processing.backlog_max_wait_hours``, default 12 h): in mode "auto", once the oldest
+recording waiting for processing has waited longer than the limit, the processing continues during calls in
+the gentle mode instead of pausing - until that recording is done (the queue works oldest first) and the
+next one is below the limit again. A recording close to the retention age (``retention.max_age_days``
+minus :data:`callrec.backlog.URGENT_MARGIN_S`) is processed during calls in EVERY mode, explicit "pause"
+included, with one lane at below-normal priority (as "reduce" - the week simulation showed the gentle mode
+too slow for this in overloaded weeks): retention would otherwise delete it right after its late processing. The explicit "pause" mode
+otherwise keeps pausing; only the backlog notice appears (:mod:`callrec.backlog`).
+
+The gentle mode itself (0.5): one lane, idle priority, EcoQoS, and at most :data:`GENTLE_THREADS` threads
+computing on average - a worker that holds more threads (it started before the call) is duty-cycled
+(:class:`WorkerThrottle`: it computes ``GENTLE_THREADS / threads`` of every :data:`DUTY_PERIOD_S`).
 """
 
 from __future__ import annotations
@@ -43,17 +56,81 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 MODES = ("auto", "pause", "gentle", "reduce")
+# Gentle mode: 2 threads on the Ryzen 7 7735U (8 cores/16 threads, 15-28 W shared with the integrated Radeon that
+# encodes/decodes the Teams video): two busy cores at EcoQoS clocks take roughly 3-5 W, about a sixth of the
+# package budget, and leave six cores for Teams - Whisper int8 at 2 threads reaches ~1/4 of the full-PC
+# throughput (the encoder scales sub-linearly, see callrec.speakers.threads). One thread would halve the
+# throughput for a small further saving (the package's base power stays), so 2 it is.
 GENTLE_THREADS = 2
+DUTY_PERIOD_S = 60.0  # duty cycle of a worker with more threads than GENTLE_THREADS in the gentle mode
 POWER_CACHE_S = 60.0
 CALL_PAUSE_MAX_S = 2 * 3600.0  # see the module doc: a pause held by the call signal alone ends after this
 
 FULL, PAUSE, GENTLE, REDUCE = "full", "pause", "gentle", "reduce"
 PAUSED_TEXT = "Verarbeitung pausiert, solange ein Call läuft"
+RETENTION_REASON = "eine Aufnahme wird bald automatisch gelöscht"
 
 _override = threading.Event()
 _lock = threading.Lock()
 _power_cache: tuple[float, Any] | None = None
 _listeners: list[Callable[[], None]] = []
+
+
+@dataclass(frozen=True)
+class Backlog:
+    """Recordings waiting for their transcription (0.5, see :mod:`callrec.backlog`)."""
+
+    waiting: int = 0
+    oldest_wait_s: float = 0.0  # since the oldest one ended (first processing) or was queued
+    urgent: int = 0  # close to the retention age: never paused
+
+    def text(self) -> str:
+        if not self.waiting:
+            return ""
+        h = self.oldest_wait_s / 3600.0
+        since = f"{h:.0f} h" if h >= 1 else f"{max(1, round(self.oldest_wait_s / 60))} min"
+        if self.waiting == 1:
+            return f"1 Aufnahme wartet seit {since}"
+        return f"{self.waiting} Aufnahmen warten, die älteste seit {since}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"waiting": self.waiting, "oldest_wait_s": round(self.oldest_wait_s), "urgent": self.urgent,
+                "text": self.text()}
+
+
+_backlog_fn: Callable[[], Backlog] | None = None
+_backlog_limit_s = 12 * 3600.0
+
+
+def set_backlog_source(fn: Callable[[], Backlog] | None) -> None:
+    """The app registers what waits (:class:`callrec.backlog.BacklogMonitor`); None = no backlog known."""
+    global _backlog_fn
+    _backlog_fn = fn
+
+
+def set_backlog_limit(hours: float) -> None:
+    """``processing.backlog_max_wait_hours`` (0 = off)."""
+    global _backlog_limit_s
+    _backlog_limit_s = max(0.0, float(hours)) * 3600.0
+
+
+def backlog_limit_s() -> float:
+    return _backlog_limit_s
+
+
+def backlog() -> Backlog:
+    fn = _backlog_fn
+    if fn is None:
+        return Backlog()
+    try:
+        return fn()
+    except Exception:  # noqa: BLE001 - a status, never an error
+        log.debug("Rückstand nicht ermittelbar", exc_info=True)
+        return Backlog()
+
+
+def over_limit(b: Backlog) -> bool:
+    return _backlog_limit_s > 0 and b.waiting > 0 and b.oldest_wait_s >= _backlog_limit_s
 
 
 class WorkerUnloaded(Exception):  # noqa: N818 - not an error: the work continues after the call
@@ -68,6 +145,7 @@ class Throttle:
     resolved: str = PAUSE  # what "auto" means on this PC
     rule: str = ""  # why auto resolved like this (German)
     override: bool = False
+    backlog: str = ""  # 0.5: why the processing continues during the call although "pause" (backlog/retention)
 
     @property
     def paused(self) -> bool:
@@ -75,13 +153,17 @@ class Throttle:
 
     def to_dict(self) -> dict[str, Any]:
         return {"action": self.action, "reason": self.reason, "mode": self.mode, "resolved": self.resolved,
-                "rule": self.rule, "override": self.override, "text": self.text()}
+                "rule": self.rule, "override": self.override, "backlog": self.backlog, "text": self.text()}
 
     def text(self) -> str:
         if self.action == PAUSE:
             return PAUSED_TEXT
+        if self.action == GENTLE and self.backlog:
+            return f"Verarbeitung läuft gedrosselt weiter, obwohl ein Call läuft: {self.backlog}"
         if self.action == GENTLE:
             return "Verarbeitung läuft gedrosselt (Sparmodus), solange ein Call läuft"
+        if self.action == REDUCE and self.backlog:
+            return f"Verarbeitung läuft mit halber Kraft weiter, obwohl ein Call läuft: {self.backlog}"
         if self.action == REDUCE:
             return "Verarbeitung läuft mit halber Kraft, solange ein Call läuft"
         if self.override and self.reason:
@@ -134,8 +216,16 @@ def current(mode: str, power: Any = None) -> Throttle:
         return Throttle(FULL, "", mode, resolved, rule)
     if _override.is_set():
         return Throttle(FULL, reason, mode, resolved, rule, override=True)
+    b = backlog()
+    if b.urgent and resolved in (PAUSE, GENTLE):
+        # hard rule, every mode ("pause" included): a recording close to its retention age would lose its transcript
+        # right after a late processing - it is worked on during the call with one lane (as "reduce")
+        return Throttle(REDUCE, reason, mode, resolved, rule, backlog=RETENTION_REASON)
     if resolved == PAUSE and call_only_for() >= CALL_PAUSE_MAX_S:
         return Throttle(GENTLE, LONG_CALL_REASON, mode, resolved, rule)
+    if resolved == PAUSE and (mode or "auto").strip().lower() == "auto" and over_limit(b):
+        limit_h = _backlog_limit_s / 3600.0
+        return Throttle(GENTLE, reason, mode, resolved, rule, backlog=f"{b.text()} (Grenze {limit_h:.0f} h)")
     return Throttle(resolved, reason, mode, resolved, rule)
 
 
@@ -265,7 +355,7 @@ class WorkerThrottle:
     def __init__(self, mode: Callable[[], str], *, lanes: int = 1, busy_lanes: int = 1, kind: str = "lanes",
                  unload_after_s: float = 0.0, set_eff: Callable[[int, bool], bool] = set_efficiency,
                  clock: Callable[[], float] = time.monotonic, report: Callable[[Throttle], None] = lambda t: None,
-                 current_fn: Callable[[str], Throttle] | None = None) -> None:
+                 current_fn: Callable[[str], Throttle] | None = None, lane_threads: int = 0) -> None:
         self.mode = mode
         self.lanes = lanes
         self.busy_lanes = busy_lanes
@@ -281,11 +371,30 @@ class WorkerThrottle:
         self.paused_since: float | None = None
         self.unloaded = False
         self.last: Throttle | None = None
+        # 0.5: threads of the lane that keeps working in the gentle mode (0 = unknown: no duty cycle)
+        self.lane_threads = lane_threads
+        self._duty_since: float | None = None
+
+    def duty(self) -> float:
+        """Share of the time the worker computes in the gentle mode (1 = always)."""
+        if self.lane_threads <= GENTLE_THREADS:
+            return 1.0
+        return GENTLE_THREADS / float(self.lane_threads)
+
+    def _duty_on(self, t: Throttle) -> bool:
+        if t.action != GENTLE or self.duty() >= 1.0:
+            self._duty_since = None
+            return True
+        now = self.clock()
+        if self._duty_since is None:
+            self._duty_since = now
+        return (now - self._duty_since) % DUTY_PERIOD_S < DUTY_PERIOD_S * self.duty()
 
     def wanted(self, t: Throttle) -> str:
+        on = self._duty_on(t)
         if self.kind == "pause":
-            return "PAUSE" if t.paused else "RESUME"
-        if t.action == PAUSE:
+            return "PAUSE" if t.paused or not on else "RESUME"
+        if t.action == PAUSE or not on:
             n = 0
         elif t.action in (GENTLE, REDUCE):
             n = min(self.lanes, max(1, self.busy_lanes))

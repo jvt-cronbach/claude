@@ -268,13 +268,25 @@ def detect_windows(model: Any, samples: Any, chunks: list[dict[str, Any]], windo
 
 
 # -- transcription -------------------------------------------------------------------------------
+def _opt_round(v: Any, ndigits: int) -> float | None:
+    return None if v is None else round(float(v), ndigits)
+
+
 def segment_dict(seg: Any) -> dict[str, Any]:
     words = [{"start": float(w.start), "end": float(w.end), "text": w.word, "probability": float(w.probability)}
              for w in (seg.words or [])]
+    # avg_logprob / compression_ratio: faster-whisper always sets them; another engine (0.5) may not know them
     return {"start": float(seg.start), "end": float(seg.end), "text": seg.text.strip(), "words": words,
-            "avg_logprob": round(float(seg.avg_logprob), 4),
-            "compression_ratio": round(float(seg.compression_ratio), 3),
-            "temperature": float(seg.temperature) if seg.temperature is not None else None}
+            "avg_logprob": _opt_round(getattr(seg, "avg_logprob", None), 4),
+            "compression_ratio": _opt_round(getattr(seg, "compression_ratio", None), 3),
+            "temperature": float(seg.temperature) if getattr(seg, "temperature", None) is not None else None}
+
+
+def piece_audio(samples: Any, piece: Piece) -> Any:
+    """The speech chunks of ``piece`` concatenated (the timeline every engine transcribes)."""
+    import numpy as np
+
+    return np.concatenate([samples[int(c["start"]):int(c["end"])] for c in piece.chunks]).astype(np.float32)
 
 
 def transcribe_piece(engine: Any, samples: Any, piece: Piece, language: str | None, options: dict[str, Any],
@@ -283,15 +295,25 @@ def transcribe_piece(engine: Any, samples: Any, piece: Piece, language: str | No
     """Transcribe one piece exactly like faster-whisper's VAD path and return original-time segments.
 
     ``engine``: WhisperModel (sequential) or BatchedInferencePipeline (``batched``)."""
-    import numpy as np
-    from faster_whisper.transcribe import restore_speech_timestamps
-
-    audio = np.concatenate([samples[int(c["start"]):int(c["end"])] for c in piece.chunks]).astype(np.float32)
+    audio = piece_audio(samples, piece)
     if batched:
         segments, _info = engine.transcribe(audio, language=language, vad_filter=False,
                                             clip_timestamps=merge_clips(piece.chunks), **options)
     else:
         segments, _info = engine.transcribe(audio, language=language, vad_filter=False, **options)
+    return restore_segments(segments, piece, on_segment, between)
+
+
+def restore_segments(segments: Iterable[Any], piece: Piece, on_segment: Callable[[float], None] = lambda f: None,
+                     between: Callable[[], None] = lambda: None) -> list[dict[str, Any]]:
+    """Segments on the concatenated speech timeline of ``piece`` -> segment dicts on the recording's clock.
+
+    Shared by every engine (0.5): faster-whisper's ``restore_speech_timestamps`` (each word is mapped by
+    the speech chunk its middle falls in), clamping to the piece's last speech, progress. ``segments``
+    are objects with ``start``, ``end``, ``text`` and ``words`` (``start``, ``end``, ``word``,
+    ``probability``) like faster-whisper's."""
+    from faster_whisper.transcribe import restore_speech_timestamps
+
     s0, s1 = piece.span
     out: list[dict[str, Any]] = []
     # ``segments`` is lazy: faster-whisper decodes the next window (batch) only when it is asked for -
@@ -492,4 +514,8 @@ def signature(job: dict[str, Any]) -> str:
     key = {"files": files, "model": job.get("model"), "device": job.get("device"),
            "compute_type": job.get("compute_type"), "decoding": job.get("decoding"), "options": job.get("options"),
            "language": job.get("language"), "vad_filter": job.get("vad_filter", True)}
+    engine = str(job.get("engine") or "whisper")
+    if engine != "whisper":  # 0.5: pieces of another engine are never mixed into a Whisper result (and back)
+        key["engine"] = engine
+        key["engine_spec"] = job.get("engine_spec")
     return hashlib.sha256(json.dumps(key, sort_keys=True, default=str).encode("utf-8")).hexdigest()

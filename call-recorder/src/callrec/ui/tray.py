@@ -60,6 +60,7 @@ class TrayIcon:
         self.recording = False
         self.title = ""
         self.status = ""
+        self.backlog = ""  # 0.5: "3 Aufnahmen warten, die älteste seit 14 h" (tooltip and menu)
         self._lock = threading.Lock()
         self._ready = threading.Event()
 
@@ -75,7 +76,10 @@ class TrayIcon:
             pystray.Menu.SEPARATOR,
             item("Letzte Aufnahme: Zusammenfassung an SharePoint übergeben \u2026", act("handoff_last")),
             item("Trotzdem jetzt verarbeiten", act("process_anyway"),
-                 visible=lambda i: "process_anyway" in self.actions and "pausiert, solange ein Call" in self.status),
+                 visible=lambda i: "process_anyway" in self.actions and "pausiert, solange ein Call" in self.status
+                 and not self.backlog),
+            item(lambda i: f"Jetzt verarbeiten ({self.backlog})", act("process_anyway"),
+                 visible=lambda i: "process_anyway" in self.actions and bool(self.backlog)),
             item("Laufende Verarbeitung abbrechen", act("cancel_processing"),
                  visible=lambda i: bool(self.status) and not self.recording),
             pystray.Menu.SEPARATOR,
@@ -103,9 +107,9 @@ class TrayIcon:
         if self.recording:
             text = f"● Aufnahme läuft – {self.title}"
         elif self.status:
-            text = self.status
+            text = self.status + (f" · {self.backlog}" if self.backlog else "")
         else:
-            text = "CallRecorder – bereit"
+            text = self.backlog or "CallRecorder – bereit"
         self.icon.title = text[:120]  # Windows tooltip limit is 127 characters
         color = RECORDING if self.recording else (BUSY if self.status else IDLE)
         self.icon.icon = make_icon(color, self.recording)
@@ -120,6 +124,13 @@ class TrayIcon:
     def set_status(self, text: str) -> None:
         with self._lock:
             self.status = text
+            self._refresh()
+
+    def set_backlog(self, text: str) -> None:
+        with self._lock:
+            if text == self.backlog:
+                return
+            self.backlog = text
             self._refresh()
 
     def notify(self, title: str, message: str) -> None:

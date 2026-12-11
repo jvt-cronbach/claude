@@ -264,6 +264,12 @@ aktuellen Stand gehört und die Version passt, und schreibt `release.json`; 3. *
 committen und pushen. Spätere Arbeitsstände auf dem Zweig ändern daran nichts. Solange `release.json`
 `"commit": null` enthält, ist nichts freigegeben (Installation und Update lehnen dann ab).
 
+**Versuch Transcribe 2 Nano (seit 0.5):** Ist der Versuch eingerichtet (Abschnitt 9, „Versuch:
+Transcribe 2 Nano“), installiert ein Update mit geänderten Anforderungen auch `requirements-nano.txt` neu –
+mit derselben Sicherung der Umgebung und demselben Zurücksetzen bei einem Fehler. Haben sich dabei die
+gepinnten Versionen geändert, ist Nano erst nach einem erneuten Selbsttest wieder auswählbar (bis dahin
+transkribiert Whisper).
+
 ---
 
 ## 5. Entra-App-Registrierung (Kalender, optional SharePoint-Upload)
@@ -1283,6 +1289,135 @@ für Englisch trainiert und hat denselben großen Encoder – nicht angeboten.
 CUDA (NVIDIA; ROCm nur in eigenen Linux-Builds) – kein Vulkan, kein DirectML. Ein integrierter Radeon-Chip
 lässt sich damit nicht nutzen; das ginge nur über eine zweite Spracherkennung (z. B. whisper.cpp mit Vulkan).
 
+
+### Rückstand begrenzen (seit 0.5)
+
+Seit 0.4.4 pausiert die Verarbeitung auf Notebooks während jedes Calls. An Tagen voller Calls, nach denen
+der Deckel sofort zugeklappt wird, warteten Aufnahmen so bis zu einigen Tagen (Wochensimulation:
+`python -m tests.weeksim`). Seit 0.5 gilt zusätzlich eine **Rückstandsgrenze**
+(`processing.backlog_max_wait_hours`, Standard **12 Stunden**, `0` = aus; *Einstellungen → Transkription*):
+
+- Wartet die **älteste** noch nicht verarbeitete Aufnahme länger als die Grenze (gezählt ab dem Ende der
+  Aufnahme; eine Neu-Transkription ab dem Auftrag), rechnet die Verarbeitung bei `auto` auch **während eines
+  Calls im Sparmodus** weiter – älteste zuerst –, bis die nächste wartende Aufnahme wieder unter der Grenze
+  liegt; danach pausiert sie wieder.
+- **Sparmodus**, so leicht wie möglich: eine Spur, niedrigste Priorität, Windows-Effizienzmodus (EcoQoS) und
+  im Mittel höchstens **2 Threads** (Ryzen 7 7735U: zwei Kerne bei Effizienztakt sind grob 3–5 W, etwa ein
+  Sechstel des gemeinsamen Budgets von Prozessor und Grafik; sechs Kerne bleiben für Teams). Ein
+  Arbeitsprozess, der vor dem Call mit mehr Threads gestartet wurde, rechnet nur einen Teil jeder Minute
+  (bei 4 Threads 30 von 60 s, bei 8 Threads 15 s) – im Mittel wieder zwei Kerne.
+- Ohne Call und am Netzteil wird wie bisher mit voller Kraft abgearbeitet; ein zugeklappter Deckel
+  (Standby) hält alles an – dagegen hilft keine Grenze.
+- **„Anhalten“** (`pause`) bleibt für alle, die während Calls nie rechnen lassen wollen: dann gilt nur der
+  Hinweis.
+- **Hinweis:** Übersicht (Karte „In Arbeit“), klassisches Hauptfenster (Verarbeitung) und Tray zeigen ab
+  einer Stunde Wartezeit „3 Aufnahmen warten, die älteste seit 14 h“, während eines Calls mit
+  **„Jetzt verarbeiten“** (volle Kraft nur für diesen Call). Ist die Grenze überschritten, kommt einmal am
+  Tag eine Benachrichtigung.
+- **Automatisches Löschen:** Eine Aufnahme, deren Löschfrist (`retention.max_age_days`, Standard 7 Tage ab
+  Beginn) in weniger als **2 Tagen** erreicht ist, wird **vorgezogen** und auch während eines Calls
+  verarbeitet – in jeder Einstellung, auch bei „Anhalten“, mit einer Spur (wie „halbe Kraft“). Sonst würde
+  ihr Transkript direkt nach einer späten Verarbeitung wieder gelöscht. Aufnahmen mit „Behalten“ sind
+  davon nicht betroffen.
+
+Wochensimulation (je 20 Wochen, Ryzen 7 7735U: Transkription ~0,3 × Gesprächsdauer; Verzögerung = Ende der
+Aufnahme bis fertig; „wach“ = ohne die Zeit mit zugeklapptem Deckel, also über Wochenenden hinweg):
+
+| Woche | 0.4.4: schlechteste / Median | 0.5 (Grenze 12 h): schlechteste / Median | unverarbeitet bis zur Löschfrist |
+|---|---|---|---|
+| normale Abende | 70,8 h (wach 12,9 h) / 3,5 h | 68,1 h (wach 8,3 h) / 3,1 h | 0 / 0 |
+| Deckel direkt nach dem letzten Call zu | 112,4 h (wach 20,6 h) / 23,9 h | 87,3 h (wach 10,1 h) / 18,2 h | 0 / 0 |
+| dazu Teams hält ab Mittwoch das Mikrofon | 137,6 h (wach 30,7 h) / 84,8 h | 71,7 h (wach 9,4 h) / 21,0 h | 0 / 0 |
+| zwei Wochen, Deckel sofort zu, Teams hält das Mikrofon, „Anhalten“ | 308,2 h / 190,0 h, 537 nie fertig | 167,1 h / 119,7 h | **1559 → 0** |
+| zwei Wochen, Deckel sofort zu, PC halb so schnell, „Anhalten“ | 260,7 h / 127,8 h | 164,2 h / 119,5 h | **371 → 0** |
+
+Der Preis: in der Woche „Deckel sofort zu“ etwa 11 Stunden Sparmodus während Calls (0.4.4: 0). Die längsten
+Verzögerungen bleiben Freitag → Montag (Wochenende mit zugeklapptem Deckel).
+
+### Versuch: Transcribe 2 Nano (seit 0.5)
+
+Cohere hat am 7. Dezember 2026 zwei offene Spracherkennungsmodelle veröffentlicht: *Transcribe 2* (~2 Mrd.
+Parameter) und *Transcribe 2 Nano* (~0,45 Mrd.), Apache 2.0, 14 Sprachen (darunter Deutsch und Englisch),
+Wort-Zeitstempel, ohne Sprechertrennung. CallRecorder kann **Nano als Versuch** neben Whisper nutzen.
+**Whisper bleibt der Standard**; Nano wird nie automatisch gewählt.
+
+**Wie es läuft:** über Hugging Face Transformers 5.27.1 (Modell `cohere_asr_v2`) auf PyTorch 2.15 (CPU) mit
+torchaudio 2.11.1 für die Wort-Zeitstempel – der einzige vom Hersteller unterstützte Weg ohne GPU (eine
+ONNX-Fassung für sherpa-onnx war bei Erscheinen nur ein offener Vorschlag, ohne Wort-Zeitstempel). Alles
+um die Erkennung herum bleibt wie bei Whisper: Sprachaktivitätserkennung, Teile und Fortschritt, Pause und
+Sparmodus während eines Calls, Fortsetzen nach dem Beenden, Sprecherzuordnung, Wiederholungsprüfung,
+Versionen. Nano rechnet mit einer Spur und allen Threads; die Gewichte werden als float32 geladen (~1,8 GB
+Arbeitsspeicher; die veröffentlichten bfloat16-Gewichte wären auf diesem Prozessor langsam).
+
+**Einrichten:** *Einstellungen → Transkription → „Versuch: Transcribe 2 Nano einrichten …“* (oder
+`callrec asr install nano`). Vorher steht, was geladen wird:
+
+- Python-Pakete, fest gepinnt in `requirements-nano.txt`: **etwa 150 MB Download, 570 MB auf der
+  Festplatte** (torch 2.15.0: 121 MB, transformers 5.27.1: 13 MB, sympy 6 MB, kernels 2,5 MB, networkx 2 MB,
+  sentencepiece 1,6 MB und 16 kleine Pakete) von pypi.org/files.pythonhosted.org. Es werden nur Pakete
+  **hinzugefügt** – vorher prüft `pip install --dry-run`, dass kein vorhandenes Paket verändert würde.
+  Geprüft mit `pip download --platform win_amd64 --python-version 3.12` und `3.13`.
+- Das Modell `CohereLabs/cohere-transcribe-2.0-nano` zum festen Stand `5c711e69110b…` (**etwa 0,92 GB**)
+  von huggingface.co, mit Fortschritt wie beim Whisper-Modell. Größe und Prüfsumme der Modelldatei und der
+  Tokenizer stehen im Programm fest; alle Dateien werden zusätzlich gegen die Angaben von Hugging Face
+  geprüft und ihre Prüfsummen beim ersten Download festgehalten.
+- Danach der **Selbsttest**: Modell laden, die zwei deutschen und zwei englischen Beispielsätze aus dem
+  Modell-Repository transkribieren, prüfen, dass jedes Wort einen Zeitstempel hat (geordnet, im Ausschnitt),
+  mit Whisper vergleichen (mindestens 60 % gleiche Wörter) und den Weg der App einmal ganz durchlaufen
+  (Abschnitte mit Pausen, ein langer Abschnitt über 30 s). Erst dann ist Nano auswählbar.
+
+Schlägt ein Schritt fehl, werden die hinzugefügten Pakete wieder deinstalliert und das Modell gelöscht – die
+Installation ist wie vorher (der Grund steht in den Einstellungen und in `logs\nano.log`).
+**„Versuch entfernen“** (`callrec asr remove nano`) deinstalliert nur die Pakete, die der Versuch
+hinzugefügt hat (nie eines, das CallRecorder selbst braucht), löscht das Modell und stellt die Erkennung
+wieder auf Whisper. Vorhandene Transkript-Versionen bleiben.
+
+**Benutzen:** *Einstellungen → Transkription → Erkennung → „Transcribe 2 Nano (Versuch)“* für neue
+Aufnahmen, oder für eine einzelne Aufnahme *Weitere … → „Mit Nano neu transkribieren (als neue Version)“*
+bzw. im Dialog „Neu transkribieren“ unter *Erkennung* (`callrec retranscribe ORDNER --engine nano`). Die
+bisherige Version bleibt; im Versionswechsler lassen sich beide Fassungen eines ganzen Gesprächs vergleichen.
+Die Kopfzeile des Transkripts nennt die Erkennung.
+
+- **Sprache:** Es gilt die Entscheidung der App (Whisper misst wie bisher an mehreren Stellen beider Spuren,
+  Deutsch als Vorgabe, Kandidaten de/en – in einem eigenen Prozess, weil Whisper und PyTorch je eine eigene
+  OpenMP-Bibliothek mitbringen und nicht im selben Prozess rechnen sollen). Nano bekommt die Sprache fest
+  vorgegeben. Nanos eigene Erkennung wird nicht genutzt: sie
+  meldet die erkannte Sprache nicht und ist laut Hersteller bei kurzen Abschnitten etwas ungenauer; Nano
+  ist bei Sprachwechseln mitten im Satz schwächer.
+- **Glossar und Zusatzkontext wirken bei Nano nicht** – das Modell hat dafür keinen dokumentierten
+  Mechanismus. Die **Korrekturliste** gilt weiter.
+- **Wortgetreu:** Nano läuft im Modus „verbatim“ (Füllwörter und Wiederholungen bleiben), nicht „clean“.
+- **Sicherheitsnetz:** Ein Fehler beim Laden oder Rechnen, kein einziges Wort bei einer Spur mit Sprache, viel
+  zu wenige Wörter (unter 25 je Minute Sprache) oder fehlende Wort-Zeitstempel (mehr als 5 % der Wörter) –
+  dann transkribiert **Whisper** die Aufnahme automatisch; die Meldung sagt es, und `meta.json`
+  (`processing.transcription.engine`) hält fest, welche Erkennung angefragt war und welche das Ergebnis lieferte.
+
+**Vergleichen – der eigentliche Zweck des Versuchs:** *Einstellungen → Transkription → „Whisper und Nano
+vergleichen …“* (oder `callrec benchmark --engines`, mit `--show-differences` die Stellen nebeneinander).
+Ausschnitte (60 s, die sprachreichste Stelle) beider Spuren der zwei neuesten Aufnahmen und – wenn eine der
+letzten 30 Aufnahmen englisch war – der neuesten englischen laufen durch beide Erkennungen, jede in einem
+eigenen Prozess: Whisper mit der eingestellten bzw. gemessenen Thread-Aufteilung, Nano mit 4, 6 und 8
+Threads gemessen und der schnellsten. Ergebnis: Echtzeitfaktor je Erkennung, höchster Speicherbedarf,
+erkannte Sprache, gleiche Wörter, Wiederholungen und leere Ausschnitte – zusammengefasst in einem Satz, z. B.
+„Nano ist auf diesem PC 6,2-mal schneller; 93 % gleiche Wörter; Abweichungen vor allem bei Namen und
+großgeschriebenen Wörtern.“ Die abweichenden Stellen stehen nebeneinander (Kontext | Whisper | Nano) **nur
+auf dem Bildschirm**; in `benchmark.json` und im Protokoll stehen nur Zahlen. Übernommen wird nichts
+automatisch.
+
+So liest man den Vergleich: Der Echtzeitfaktor ist Rechenzeit ÷ Länge des Ausschnitts (kleiner = schneller).
+„Gleiche Wörter“ zählt Wörter ohne Groß-/Kleinschreibung und Satzzeichen in derselben Reihenfolge; welche
+Fassung bei einer Abweichung stimmt, zeigt nur das Nachhören – Whisper ist dabei nicht die Wahrheit. Die
+Kategorien (Zahlen, Füllwörter, großgeschriebene Wörter – im Deutschen Namen *und* Substantive –, kurze
+Wörter) geben einen Hinweis, wo die Unterschiede liegen.
+
+**Nicht geprüft** (das Modell konnte bei der Entwicklung nicht ausgeführt werden; der Selbsttest prüft genau
+diese Annahmen, und zur Laufzeit fällt alles Unplausible auf Whisper zurück): dass die Transformers-Aufrufe
+mit diesen Modelldateien so arbeiten wie im Quelltext von 5.27.1 beschrieben, dass torchaudio 2.11.1 mit
+PyTorch 2.15 unter Windows lädt, dass PyTorch und die von faster-whisper (nur für Audio und
+Sprachaktivitätserkennung) mitgeladene CTranslate2-Bibliothek im Nano-Prozess nur eine OpenMP-Laufzeit nutzen, die Geschwindigkeit und der Speicherbedarf auf dem Ryzen 7 7735U, die
+Erkennungsqualität bei Teams-Audio, und dass der feste Modellstand der aktuelle von Cohere ist (übernommen aus
+einer unabhängigen Implementierung, beim Download gegen Hugging Face geprüft).
+
 ---
 
 ## 10. Zusammenfassung an SharePoint übergeben
@@ -1438,8 +1573,10 @@ Umgebung):
 | `tray [--minimized] [--ui web\|classic [--once]]` (oder ohne Argument) | Hauptfenster und Tray-Symbol starten; `--minimized` nur im Infobereich (so startet der Autostart); `--ui` wählt die Oberfläche und merkt sie (Abschnitt 7d), mit `--once` nur für diesen Start |
 | `record [--title T] [--participants "A <a@x>; B"] [--ics F] [--no-calendar] [--no-process]` | Aufnahme in der Konsole (Einwilligung durch Eintippen von `ja` im Konsolenfenster; umgeleitete Eingabe wird nicht akzeptiert) |
 | `process <Ordner> [--steps …] [--model M] [--device cuda\|cpu] [--language de\|en\|auto] [--preset P]` | (Neu-)Verarbeitung; Schritte: `finalize,transcribe,diarize,identify,render,summarize` oder Presets `all`, `retranscribe`, `rediarize`, `resummarize`, `render` |
-| `retranscribe <Ordner> [--preset P] [--language en\|de\|auto] [--profile schnell\|ausgewogen\|genau]` | mit aktuellen Einstellungen neu transkribieren (neue Version, alte bleibt); `--language` erzwingt die Sprache für diesen Lauf (`auto` = neu erkennen), `--profile` Tempo/Genauigkeit |
+| `retranscribe <Ordner> [--preset P] [--language en\|de\|auto] [--profile schnell\|ausgewogen\|genau] [--engine whisper\|nano]` | mit aktuellen Einstellungen neu transkribieren (neue Version, alte bleibt); `--language` erzwingt die Sprache für diesen Lauf (`auto` = neu erkennen), `--profile` Tempo/Genauigkeit, `--engine nano` mit dem Versuch Transcribe 2 Nano |
 | `benchmark [--seconds S] [--folder F] [--no-diarization] [--show]` | Transkriptionsgeschwindigkeit dieses PCs messen (Profile, Thread-Aufteilung, Sprechertrennung) und die schnellste Aufteilung übernehmen; `--show` zeigt die letzte Messung (Abschnitt 9, „Geschwindigkeit“) |
+| `benchmark --engines [--show-differences] [--seconds S] [--folder "A;B"]` | Whisper und Transcribe 2 Nano auf Ausschnitten eigener Aufnahmen vergleichen; `--show-differences` zeigt die abweichenden Stellen nebeneinander (nur in der Konsole) |
+| `asr status \| install \| selftest \| remove [nano] [--yes]` | Versuch Transcribe 2 Nano: Stand anzeigen, einrichten (zeigt vorher, was geladen wird), Selbsttest wiederholen, entfernen |
 | `versions <Ordner>` | Versionen von Transkript und Zusammenfassung mit Einstellungen |
 | `handoff <Ordner> [--yes]` | **nur** die Zusammenfassung an SharePoint übergeben (mit Vorschau/Rückfrage) |
 | `llm models \| version \| pull [Modell]` | Sprachmodelle anzeigen, Ollama-Version, Modell laden/aktualisieren |
@@ -1509,6 +1646,8 @@ Wichtige Einstellungen:
 | `transcription.profile` | `ausgewogen` | `schnell`, `ausgewogen`, `genau` oder `eigene` (dann gelten `beam_size`, `temperature_fallback`, `vad_*`, `language_detection_windows`) |
 | `transcription.cpu_threads` / `parallel_lanes` | `0` / `0` | Whisper-Threads insgesamt und parallele Spuren; `0` = automatisch (alle physischen Kerne, 2 Spuren ab 4 Kernen, bzw. Ergebnis von `callrec benchmark`) |
 | `processing.during_call` | `auto` | während eines Anrufs/einer Aufnahme: `auto` = auf Notebooks `pause`, ohne Akku `gentle`; `pause` = anhalten; `gentle` = eine Spur, niedrigste Priorität, Effizienzmodus; `reduce` = etwa die Hälfte der Kerne (bis 0.4.3) |
+| `processing.backlog_max_wait_hours` | `12` | Rückstand begrenzen: wartet die älteste noch nicht verarbeitete Aufnahme länger (Stunden), wird bei `auto` auch während eines Calls im Sparmodus weitergerechnet; `0` = aus (Abschnitt 9, „Rückstand begrenzen“) |
+| `transcription.engine` | `whisper` | `whisper` oder `nano` (Versuch Transcribe 2 Nano – erst nach Einrichtung und bestandenem Selbsttest; Abschnitt 9) |
 | `processing.unload_after_minutes` | `15` | ein so lange pausierter Arbeitsprozess wird beendet (gibt ~1,6 GB frei) und setzt nach dem Call fort; `0` = nie |
 | `processing.parallel_diarization` | `auto` | Sprechertrennung gleichzeitig mit der Transkription: `auto` (Messung, sonst ab 6 Kernen), `on`, `off` |
 | `transcription.beam_size` | `5` | Suchbreite (nur bei Profil `eigene`) |

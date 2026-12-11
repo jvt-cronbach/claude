@@ -228,7 +228,17 @@ def download_whisper_model(model: str, download_root: str | Path, report: Downlo
     """Download (or complete) the model into ``download_root``; returns the snapshot folder."""
     if is_local_path(model):
         return model
-    repo = repo_for(model)
+    return download_snapshot(repo_for(model), download_root, report, allow_patterns=ALLOW_PATTERNS,
+                             snapshot_download=snapshot_download, disk_report=disk_report,
+                             disk_interval_s=disk_interval_s)
+
+
+def download_snapshot(repo: str, download_root: str | Path, report: DownloadReport, *, revision: str | None = None,
+                      allow_patterns: list[str] | None = None, ignore_patterns: list[str] | None = None,
+                      snapshot_download: Callable[..., str] | None = None, disk_report: DiskReport | None = None,
+                      disk_interval_s: float = 2.0) -> str:
+    """Any Hugging Face repository (0.5: also the Transcribe 2 Nano experiment, at a pinned ``revision``)
+    with the progress machinery above; returns the snapshot folder."""
     remove_stale_partials(download_root, repo)
     if snapshot_download is None:
         from huggingface_hub import snapshot_download as hf_snapshot_download
@@ -240,14 +250,40 @@ def download_whisper_model(model: str, download_root: str | Path, report: Downlo
     if xet is not None:
         watched.append(xet)
     watcher = DiskWatcher(watched, disk_report, disk_interval_s).start() if disk_report else None
+    kwargs: dict[str, Any] = {}
+    if revision:
+        kwargs["revision"] = revision
+    if ignore_patterns:
+        kwargs["ignore_patterns"] = ignore_patterns
     try:
-        path = snapshot_download(repo, cache_dir=str(download_root), allow_patterns=ALLOW_PATTERNS,
-                                 tqdm_class=make_tqdm_class(agg))
+        path = snapshot_download(repo, cache_dir=str(download_root), allow_patterns=allow_patterns,
+                                 tqdm_class=make_tqdm_class(agg), **kwargs)
     finally:
         if watcher is not None:
             watcher.stop()
     agg.finish()
     return str(path)
+
+
+def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            b = fh.read(chunk)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def git_blob_sha1(path: Path) -> str:
+    """The git object id of a file (how Hugging Face names files that are not stored with LFS)."""
+    import hashlib
+
+    data = Path(path).read_bytes()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()  # noqa: S324 - an identifier, not security
 
 
 class ModelIncomplete(RuntimeError):

@@ -305,12 +305,26 @@ class AppActions:
         return True
 
     def retranscribe(self, rec: Recording | None = None, language: str | None = None, preset: str | None = None,
-                     profile: str | None = None) -> bool:
+                     profile: str | None = None, engine: str | None = None) -> bool:
         rec = self._resolve(rec)
         if rec is None or not self.cloud_ok(rec, STEP_PRESETS["retranscribe"]):
             return False
-        self.controller.retranscribe(rec, language=language, preset=preset, **({'profile': profile} if profile else {}))
+        if engine == "nano":
+            from callrec.asr import nano
+
+            st = nano.status()
+            if not st.ready:
+                self.ui.notify("Transcribe 2 Nano nicht nutzbar", st.text)
+                return False
+        extra: dict[str, str] = {}
+        if profile:
+            extra["profile"] = profile
+        if engine:
+            extra["engine"] = engine
+        self.controller.retranscribe(rec, language=language, preset=preset, **extra)
         what = language_label(language) if language else "aktuelle Einstellungen"
+        if engine == "nano":
+            what = "mit Transcribe 2 Nano (Versuch), als neue Version"
         self.ui.notify("Neu-Transkription gestartet", f"{rec.folder.name}: {what}" + (f", Preset {preset}" if preset else ""))
         self._changed(rec)
         return True
@@ -685,7 +699,12 @@ class AppActions:
             return False
         language, preset, *rest = choice
         profile = rest[0] if rest else None
-        return self.retranscribe(rec, language=language, preset=preset, profile=profile)
+        engine = rest[1] if len(rest) > 1 else None
+        return self.retranscribe(rec, language=language, preset=preset, profile=profile, engine=engine)
+
+    def retranscribe_nano(self, rec: Recording | None = None) -> bool:
+        """0.5: „Aufnahme mit Nano neu transkribieren (als neue Version)“ - one click, the current version stays."""
+        return self.retranscribe(rec, engine="nano")
 
     def settings(self, tab: str = "") -> bool:
         # names of the endpoints only (no PortAudio, no device opened); read once per settings dialog

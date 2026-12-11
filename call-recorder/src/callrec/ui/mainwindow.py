@@ -661,6 +661,7 @@ class MainWindow:
             "play": self._a(self.app.play),
             "folder": self._a(self.app.open_folder),
             "retranscribe": self._a(self.app.ask_retranscribe),
+            "retranscribe_nano": self._a(self.app.retranscribe_nano),
             "assign_event": self._a(self.app.assign_event),
             "participants": self._a(self.app.edit_participants),
             "recheck": self._a(self.app.recheck_speakers),
@@ -703,6 +704,7 @@ class MainWindow:
             ("rerender", "Transkript neu darstellen"),
             ("speaker_limit", "Weitere Sprecher zulassen / begrenzen"),
             ("retranscribe", "Neu transkribieren …"),
+            ("retranscribe_nano", "Mit Nano neu transkribieren (als neue Version)"),
             ("reprocess", "Komplett neu verarbeiten …"),
             ("rename", "Umbenennen …"),
             ("pin", "Behalten (nicht automatisch löschen)"),
@@ -894,7 +896,43 @@ class MainWindow:
         self.msg_frame.bind("<Configure>", lambda e: self.msg_lbl.configure(
             wraplength=max(250, e.width - self.px(320))))
         self.msg_frame.grid_remove()
+        # 0.5: backlog notice ("3 Aufnahmen warten, die älteste seit 14 h") with „Jetzt verarbeiten“
+        self.backlog_frame = ttk.Frame(f)
+        self.backlog_frame.grid(row=2, column=0, columnspan=5, sticky="we", padx=self.px(8), pady=(0, self.px(4)))
+        self.backlog_frame.columnconfigure(0, weight=1)
+        self.backlog_var = tk.StringVar(value="")
+        ttk.Label(self.backlog_frame, textvariable=self.backlog_var, wraplength=self.px(700)).grid(
+            row=0, column=0, sticky="we")
+        self.backlog_btn = ttk.Button(self.backlog_frame, text="Jetzt verarbeiten", command=self.process_backlog_now)
+        self.backlog_btn.grid(row=0, column=1, padx=self.px(4))
+        self.backlog_frame.grid_remove()
         return f
+
+    def process_backlog_now(self) -> None:
+        from callrec.backlog import process_now
+
+        self.show_message(process_now(), "info")
+        self._update_backlog()
+
+    def _update_backlog(self) -> None:
+        from callrec.backlog import notice, notice_hint
+
+        try:
+            n = notice()
+        except Exception:  # noqa: BLE001 - a hint only
+            n = {}
+        if not n.get("show"):
+            self.backlog_frame.grid_remove()
+            return
+        text = str(n.get("text") or "")
+        if n.get("over_limit"):
+            text += f" – länger als {n.get('limit_h', 0):.0f} h. " + notice_hint(self.cfg.processing.during_call)
+        self.backlog_var.set(text)
+        if n.get("call"):
+            self.backlog_btn.grid()
+        else:
+            self.backlog_btn.grid_remove()
+        self.backlog_frame.grid()
 
     # ------------------------------------------------------------------
     # show / hide / geometry
@@ -1068,6 +1106,7 @@ class MainWindow:
             self.cancel_btn.state(["disabled"] if cur.cancel_requested else ["!disabled"])
         n = len(snap.pending)
         self.queue_var.set(f"{n} weitere wartend" if n else "")
+        self._update_backlog()
         if n:
             self.clear_queue_btn.grid()
         else:

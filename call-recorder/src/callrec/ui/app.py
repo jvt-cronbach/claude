@@ -428,6 +428,8 @@ def _run_tk(cfg: Config, log_file: Any, start_minimized: bool, fallback_notice: 
     if sys.platform == "win32":
         detection.apply_config()  # mode "off" (or enabled = false): no thread at all
     housekeeping = Housekeeping(controller, queue, ui.notify, detection)
+    housekeeping.install_backlog()  # 0.5: backlog limit, retention rule, daily notice
+    housekeeping.on_backlog = lambda d: ui.post(lambda: _show_backlog(ui, d))
     actions.housekeeping = housekeeping
     housekeeping.start_orphan_check()  # workers left by a crashed earlier instance of this installation
 
@@ -477,3 +479,10 @@ def _process_anyway() -> None:
     from callrec.throttle import set_override
 
     set_override(True)
+
+
+def _show_backlog(ui: Any, notice: dict[str, Any]) -> None:
+    """0.5: the backlog in the tray (tooltip and „Jetzt verarbeiten“)."""
+    tray = getattr(ui, "tray", None)
+    if tray is not None and hasattr(tray, "set_backlog"):
+        tray.set_backlog(str(notice.get("text") or "") if notice.get("show") else "")

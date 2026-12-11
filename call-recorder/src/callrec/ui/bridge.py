@@ -29,7 +29,7 @@ jslog = logging.getLogger("callrec.ui.page")
 _ID = re.compile(r"^[^\\/:*?\"<>|\x00-\x1f]{1,200}$")
 REC_ACTIONS = ("process_now", "review", "resummarize", "handoff", "play", "folder", "retranscribe", "assign_event",
                "participants", "recheck", "rerender", "speaker_limit", "reprocess", "explain", "diagnostics",
-               "reconstruct")
+               "reconstruct", "retranscribe_nano")
 
 
 # js_api object -> {"core": WebCore, "window": name}; not reachable by attribute access from the page
@@ -165,6 +165,7 @@ class Bridge:
             "route": (self._route_view() if c.is_recording else None) or {},
             "queue": queue_dto(core.queue.snapshot()),
             "throttle": self._throttle(),
+            "backlog": self._backlog(),
             "status": core.ui.status_text,
             "setup": core.setup_summary,
             "me": core.me_name(),
@@ -304,8 +305,12 @@ class Bridge:
         info = self._info(rec)
         core = _core(self)
         busy = core.controller.is_busy(rec)
-        return recording_detail(info, busy, self._recording_id() == rec.folder.name,
-                                core.controller.calendar.source is not None, core.cfg.retention)
+        from callrec.asr import nano
+
+        d = recording_detail(info, busy, self._recording_id() == rec.folder.name,
+                             core.controller.calendar.source is not None, core.cfg.retention)
+        d["nano_ready"] = nano.is_ready()  # 0.5: „Mit Nano neu transkribieren (als neue Version)“
+        return d
 
     @safe
     def get_text(self, rec_id: str, kind: str, file: str = "") -> dict[str, Any]:
@@ -332,7 +337,7 @@ class Bridge:
             "rerender": lambda: a.rerender(rec), "speaker_limit": lambda: a.toggle_speaker_limit(rec),
             "reprocess": lambda: a.reprocess(rec),
             "explain": lambda: a.explain_speakers(rec), "diagnostics": lambda: a.export_diagnostics(rec),
-            "reconstruct": lambda: a.reconstruct(rec),
+            "reconstruct": lambda: a.reconstruct(rec), "retranscribe_nano": lambda: a.retranscribe_nano(rec),
         }
         return self._post(fns[key])
 
@@ -451,6 +456,23 @@ class Bridge:
             return throttle.current(_core(self).cfg.processing.during_call).to_dict()
         except Exception:  # noqa: BLE001 - a status line, never an error
             return {}
+
+    def _backlog(self) -> dict[str, Any]:
+        from callrec.backlog import notice, notice_hint
+
+        try:
+            n = notice()
+            n["hint"] = notice_hint(_core(self).cfg.processing.during_call)
+            return n
+        except Exception:  # noqa: BLE001 - a status line, never an error
+            return {}
+
+    @safe
+    def process_backlog(self) -> dict[str, Any]:
+        """0.5: „Jetzt verarbeiten“ in the backlog notice."""
+        from callrec.backlog import process_now
+
+        return {"ok": True, "text": process_now()}
 
     @safe
     def process_anyway(self) -> dict[str, Any]:
@@ -605,6 +627,14 @@ class Bridge:
         if action != "start":
             raise BridgeError("Unbekannte Aktion.")
         return dict(core.start_benchmark())
+
+    @safe
+    def nano_experiment(self, action: str = "info") -> dict[str, Any]:
+        """0.5: Versuch Transcribe 2 Nano - info | install | selftest | remove | compare (progress as events)."""
+        exp = _core(self).nano_experiment()
+        if action == "info":
+            return dict(exp.info())
+        return dict(exp.start(str(action)))
 
     @safe
     def whisper_models(self, action: str = "list", name: str = "", force_gpu: bool = False) -> dict[str, Any]:

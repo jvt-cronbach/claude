@@ -925,12 +925,25 @@ def test_web_retranscribe_dialog_returns_the_profile():
 
     d = WebDialogPort.__new__(WebDialogPort)
     d.broker = Broker({"ok": True, "language": "de", "preset": "", "profile": "schnell"})
-    assert d.ask_retranscribe(Rec(), []) == ("de", None, "schnell")
+    assert d.ask_retranscribe(Rec(), []) == ("de", None, "schnell", None)
     assert [p["key"] for p in d.broker.asked["profiles"]] == ["schnell", "ausgewogen", "genau"]
     d.broker = Broker({"ok": True, "language": "de", "preset": "", "profile": "turbo"})
     assert d.ask_retranscribe(Rec(), []) is None
     d.broker = Broker({"ok": True, "language": "en"})
-    assert d.ask_retranscribe(Rec(), []) == ("en", None, None)
+    assert d.ask_retranscribe(Rec(), []) == ("en", None, None, None)
+    # 0.5: the engine only while the Transcribe 2 Nano experiment is ready
+    assert d.broker.asked["engines"] == []
+    d.broker = Broker({"ok": True, "language": "de", "engine": "nano"})
+    assert d.ask_retranscribe(Rec(), []) is None  # not offered -> not accepted
+    from callrec.asr import nano
+
+    real = nano.is_ready
+    nano.is_ready = lambda: True  # type: ignore[assignment]
+    try:
+        assert d.ask_retranscribe(Rec(), []) == ("de", None, None, "nano")
+        assert [e["key"] for e in d.broker.asked["engines"]] == ["whisper", "nano"]
+    finally:
+        nano.is_ready = real  # type: ignore[assignment]
 
 
 def test_distil_models_get_an_honest_note():

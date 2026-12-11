@@ -77,6 +77,15 @@ def cmd_process(args: argparse.Namespace) -> int:
             kwargs["language"] = language
         if getattr(args, "profile", None):
             kwargs["profile"] = args.profile
+        if getattr(args, "engine", None):
+            kwargs["engine"] = args.engine
+            if args.engine == "nano":
+                from callrec.asr import nano
+
+                st = nano.status()
+                if not st.ready:
+                    print(f"Transcribe 2 Nano ist nicht nutzbar: {st.text} (callrec asr install nano)")
+                    return 1
         result = pipeline.run(rec, args.steps, _print_progress, **kwargs)
     except (KeyboardInterrupt, TranscriptionCancelled):
         _say("Abgebrochen. Ein erneuter Aufruf setzt fort (bereits geladene Modelldateien bleiben erhalten).")
@@ -966,9 +975,16 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
 
     cfg = load_config()
     if args.show:
+        from callrec.asr.benchmark import engine_report_lines
+
         last = load_result()
-        print("\n".join(report_lines(last)) if last else "Noch keine Messung auf diesem PC (callrec benchmark).")
+        print("\n".join(report_lines(last)) if last and last.get("runs") else
+              "Noch keine Messung auf diesem PC (callrec benchmark).")
+        if last and isinstance(last.get("engines"), dict):
+            print("\n".join(engine_report_lines(last["engines"])))
         return 0
+    if args.engines:
+        return _benchmark_engines(cfg, args)
     print("Messung der Transkriptionsgeschwindigkeit – dauert einige Minuten, der Prozessor ist dabei voll "
           "ausgelastet. Bitte währenddessen nicht aufnehmen.")
 
@@ -990,6 +1006,107 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
     default_status().finish()
     print("\n".join(report_lines(res)))
     print("Gespeichert – bei automatischen Einstellungen nutzt CallRecorder ab jetzt diese Werte.")
+    return 0
+
+
+def cmd_asr(args: argparse.Namespace) -> int:
+    """0.5: the Transcribe 2 Nano experiment - status | install | selftest | remove (see callrec.asr.nano)."""
+    from callrec.asr import nano
+    from callrec.console import default_status
+
+    cfg = load_config()
+
+    def progress(f: float | None, msg: str) -> None:
+        default_status().update(msg if f is None else f"{msg} ({int(f * 100)} %)")
+
+    def confirm(question: str) -> bool:
+        if args.yes:
+            return True
+        if sys.stdin is None or not sys.stdin.isatty():
+            print("Bitte in einem Konsolenfenster bestätigen oder --yes angeben.")
+            return False
+        return input(f"{question} [ja/nein]: ").strip().lower() in ("ja", "j", "yes", "y")
+
+    if args.action == "status":
+        st = nano.status()
+        print(f"Transcribe 2 Nano (Versuch): {st.text}")
+        for line in nano.selftest_lines(st.selftest):
+            print(f"  {line}")
+        print(f"Eingestellte Erkennung: {cfg.transcription.engine}")
+        if st.state == "absent":
+            print("Einrichten: callrec asr install nano")
+        return 0
+    if args.action == "install":
+        print(nano.plan_text())
+        if not confirm("Jetzt einrichten?"):
+            return 1
+        try:
+            nano.installer_for(cfg, progress).run()
+        except (nano.NanoError, OSError, RuntimeError, ValueError) as exc:
+            default_status().finish()
+            print(f"Nicht eingerichtet: {exc}")
+            print("Der vorherige Stand wurde wiederhergestellt.")
+            return 1
+        default_status().finish()
+        print("\n".join(nano.selftest_lines(nano.load_state().get("selftest") or {})))
+        print("Eingerichtet. Auswählen: Einstellungen → Transkription → Erkennung, einzelne Aufnahme: "
+              "callrec retranscribe ORDNER --engine nano; Vergleich: callrec benchmark --engines")
+        return 0
+    if args.action == "selftest":
+        try:
+            res = nano.rerun_selftest(nano.installer_for(cfg, progress))
+        except nano.NanoError as exc:
+            default_status().finish()
+            print(exc)
+            return 1
+        default_status().finish()
+        print("\n".join(nano.selftest_lines(res)))
+        return 0 if res.get("ok") else 1
+    # remove
+    why = nano.busy_reason()
+    if why:
+        print(why)
+        return 1
+    if not confirm("Versuch Transcribe 2 Nano entfernen (Pakete und Modell)?"):
+        return 1
+    try:
+        done = nano.remove(progress=progress)
+    except nano.NanoError as exc:
+        default_status().finish()
+        print(exc)
+        return 1
+    default_status().finish()
+    if nano.reset_engine_setting():
+        done.append("Erkennung in den Einstellungen wieder auf Whisper gestellt.")
+    print("\n".join(done))
+    return 0
+
+
+def _benchmark_engines(cfg: Any, args: argparse.Namespace) -> int:
+    """``callrec benchmark --engines``: Whisper and Transcribe 2 Nano on excerpts of the own recordings."""
+    from callrec.asr.benchmark import difference_lines, engine_report_lines, run_engine_comparison
+    from callrec.console import default_status
+
+    print("Vergleich Whisper / Transcribe 2 Nano auf Ausschnitten eigener Aufnahmen – dauert einige Minuten, der "
+          "Prozessor ist dabei voll ausgelastet. Die Texte werden nur hier angezeigt und nirgends gespeichert.")
+
+    def progress(f: float, msg: str) -> None:
+        default_status().update(f"Vergleich: {msg}" if f < 0 else f"Vergleich {int(f * 100)} %" + (f" ({msg})" if msg else ""))
+
+    folders = [Path(f) for f in (args.folder.split(";") if args.folder else [])] or None
+    try:
+        res = run_engine_comparison(cfg, folders, float(args.seconds or 60), progress)
+    except (FileNotFoundError, RuntimeError) as exc:
+        default_status().finish()
+        print(f"Vergleich nicht möglich: {exc}")
+        return 1
+    default_status().finish()
+    print("\n".join(engine_report_lines(res)))
+    if args.show_differences:
+        print("Unterschiede (nur hier angezeigt):")
+        print("\n".join(difference_lines(res)) or "  keine")
+    else:
+        print("Unterschiede Wort für Wort: callrec benchmark --engines --show-differences")
     return 0
 
 
@@ -1186,6 +1303,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--preset", help="Preset für diese Verarbeitung (überschreibt general.preset)")
     pr.add_argument("--profile", choices=["schnell", "ausgewogen", "genau"],
                     help="Tempo/Genauigkeit der Transkription für diese Verarbeitung")
+    pr.add_argument("--engine", choices=["whisper", "nano"],
+                    help="Erkennung für diese Verarbeitung (nano = Versuch Transcribe 2 Nano)")
     pr.set_defaults(func=cmd_process)
 
     pr.add_argument("--confirm-anthropic", action="store_true", help=argparse.SUPPRESS)
@@ -1203,9 +1322,12 @@ def build_parser() -> argparse.ArgumentParser:
             sp.add_argument("--language", help="Sprache für diese Neu-Transkription: de, en … oder auto (neu erkennen)")
             sp.add_argument("--profile", choices=["schnell", "ausgewogen", "genau"],
                             help="Tempo/Genauigkeit für diese Neu-Transkription")
+            sp.add_argument("--engine", choices=["whisper", "nano"],
+                            help="Erkennung für diese Neu-Transkription (nano = Versuch Transcribe 2 Nano, als "
+                                 "neue Version)")
         sp.set_defaults(func=cmd_process, steps=_steps(preset), model=None, device=None)
         if name != "retranscribe":
-            sp.set_defaults(language=None, profile=None)
+            sp.set_defaults(language=None, profile=None, engine=None)
 
     s = sub.add_parser("speakers", help="Sprecher einer Aufnahme anzeigen")
     s.add_argument("folder")
@@ -1314,7 +1436,16 @@ def build_parser() -> argparse.ArgumentParser:
     bm.add_argument("--seconds", type=float, help="Länge des Ausschnitts in Sekunden (Standard 90)")
     bm.add_argument("--no-diarization", action="store_true", help="Sprechertrennung nicht messen")
     bm.add_argument("--show", action="store_true", help="nur die letzte Messung anzeigen")
+    bm.add_argument("--engines", action="store_true",
+                    help="Whisper und Transcribe 2 Nano (Versuch) auf Ausschnitten eigener Aufnahmen vergleichen")
+    bm.add_argument("--show-differences", action="store_true",
+                    help="mit --engines: die abweichenden Stellen nebeneinander zeigen (nur in der Konsole)")
     bm.set_defaults(func=cmd_benchmark)
+    asr = sub.add_parser("asr", help="Versuch Transcribe 2 Nano: status | install | selftest | remove")
+    asr.add_argument("action", choices=["status", "install", "selftest", "remove"])
+    asr.add_argument("engine", choices=["nano"], nargs="?", default="nano")
+    asr.add_argument("--yes", action="store_true", help="ohne Rückfrage")
+    asr.set_defaults(func=cmd_asr)
     gp = sub.add_parser("gpu", help="Ist eine NVIDIA-GPU nutzbar? Effektives Gerät/Modell anzeigen")
     gp.add_argument("--recheck", action="store_true", help="erneut prüfen (sonst gespeichertes Ergebnis)")
     gp.set_defaults(func=cmd_gpu)

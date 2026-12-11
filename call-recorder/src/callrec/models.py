@@ -139,6 +139,7 @@ class AsrResult:
     model: str = ""
     device: str = ""
     compute_type: str = ""
+    engine: str = ""  # 0.5: "whisper" | "nano" ("" = written before engines existed: Whisper)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -164,6 +165,7 @@ class AsrResult:
             model=str(d.get("model", "")),
             device=str(d.get("device", "")),
             compute_type=str(d.get("compute_type", "")),
+            engine=str(d.get("engine", "")),
         )
 
 

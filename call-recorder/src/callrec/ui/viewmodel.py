@@ -433,6 +433,7 @@ def action_states(info: RecordingInfo, recording_now: bool, busy: bool, calendar
     """Which actions of a recording are possible right now (see :func:`disabled_reasons` for why not)."""
     audio = info.has_audio
     material = not info.reduced  # transcript and speaker data still there
+    retranscribe = info.recording_status in ("stopped", "recovered") and not recording_now and audio
     return {
         "process_now": info.needs_processing and not busy and not recording_now and audio,
         "handoff": info.has_summary,
@@ -455,7 +456,15 @@ def action_states(info: RecordingInfo, recording_now: bool, busy: bool, calendar
         "delete_material": not busy and not recording_now and material and info.recording_status != "recording",
         "pin": True,
         "reconstruct": info.remote_silent and not busy and not recording_now and audio and material,
+        # 0.5: „Mit Nano neu transkribieren (als neue Version)“ - only while the experiment is ready
+        "retranscribe_nano": retranscribe and _nano_ready(),
     }
+
+
+def _nano_ready() -> bool:
+    from callrec.asr import nano
+
+    return nano.is_ready()
 
 
 def disabled_reasons(info: RecordingInfo) -> dict[str, str]:
@@ -469,7 +478,8 @@ def disabled_reasons(info: RecordingInfo) -> dict[str, str]:
             out[k] = why
     elif not info.has_audio:
         why = "Das Audio dieser Aufnahme wurde gelöscht."
-        for k in ("retranscribe", "reprocess", "play", "process_now", "speaker_limit", "delete_audio", "reconstruct"):
+        for k in ("retranscribe", "retranscribe_nano", "reprocess", "play", "process_now", "speaker_limit",
+                  "delete_audio", "reconstruct"):
             out[k] = why
     return out
 

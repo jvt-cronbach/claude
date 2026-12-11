@@ -845,3 +845,7 @@ body.companion { -webkit-user-select: none; user-select: none; }
 .evc .evo-l1 { font-weight: 600; }
 .evc .rd { overflow-wrap: anywhere; }
 .evd-q { position: sticky; top: 0; z-index: 2; margin-bottom: var(--s-3); box-shadow: 0 -8px 0 var(--surface); }
+/* 0.5: engine comparison, side by side (shown locally only) */
+table.diff { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: var(--s-2); table-layout: fixed; }
+table.diff th, table.diff td { text-align: left; vertical-align: top; padding: 4px 6px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+table.diff th { font-weight: 600; }

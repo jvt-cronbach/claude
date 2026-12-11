@@ -35,6 +35,7 @@ class Job:
     language: str | None = None  # one-off transcription language ("auto" = detect again)
     preset: str | None = None  # one-off preset for this job (None = current settings)
     profile: str | None = None  # one-off transcription profile ("schnell", "ausgewogen", "genau")
+    engine: str | None = None  # 0.5: one-off recognition engine ("whisper" | "nano")
     result: ProcessResult | None = field(default=None, init=False)
     error: BaseException | None = field(default=None, init=False)
     id: int = field(default_factory=lambda: next(_ids), init=False)
@@ -112,6 +113,28 @@ class ProcessingQueue:
         self._listeners: list[Callable[[Job], None]] = []
         self.busy = False
         self._shutting_down = False
+        self._priority: Callable[[Job], int] | None = None  # 0.5: lower first (callrec.backlog), else FIFO
+
+    def set_priority(self, fn: Callable[[Job], int] | None) -> None:
+        """``fn(job)``: a waiting job with a lower value runs first (recordings close to the retention age);
+        equal values keep the order of submission."""
+        self._priority = fn
+
+    def _pick(self, job: Job) -> Job | None:
+        """The job to run for this queue token (every submit puts one token; a token runs at most one job). Without
+        a priority: the token's own job. With one: the waiting job of the lowest value, first in first out among
+        equals - a token whose job already ran early is then used for the next one (or skipped)."""
+        fn = self._priority
+        if fn is None:
+            return job if job.state == QUEUED else None
+        waiting = [j for j in self._pending if j.state == QUEUED]
+        if not waiting:
+            return None
+        try:
+            return min(waiting, key=fn)  # min() keeps the first of equal values
+        except Exception:  # noqa: BLE001 - the order is an optimisation
+            log.debug("Priorität nicht ermittelbar", exc_info=True)
+            return job if job.state == QUEUED else waiting[0]
 
     def start(self) -> None:
         if not self._started:
@@ -123,8 +146,9 @@ class ProcessingQueue:
         self._listeners.append(fn)
 
     def submit(self, rec: Recording, steps: Iterable[str] = ALL_STEPS, on_done: Callable[..., None] | None = None,
-               language: str | None = None, preset: str | None = None, profile: str | None = None) -> Job:
-        job = Job(rec, frozenset(steps), on_done, language, preset or None, profile or None)
+               language: str | None = None, preset: str | None = None, profile: str | None = None,
+               engine: str | None = None) -> Job:
+        job = Job(rec, frozenset(steps), on_done, language, preset or None, profile or None, engine or None)
         with self._lock:
             self._pending.append(job)
         self._q.put(job)
@@ -243,9 +267,11 @@ class ProcessingQueue:
             if job is None:
                 break
             with self._lock:
-                if job.state == CANCELLED or self._shutting_down:  # removed while waiting / app exit
+                picked = None if self._shutting_down else self._pick(job)
+                if picked is None:  # removed while waiting / app exit / ran early
                     self._q.task_done()
                     continue
+                job = picked
                 if job in self._pending:
                     self._pending.remove(job)
                 self._current = job
@@ -268,6 +294,8 @@ class ProcessingQueue:
                     kwargs["language"] = job.language
                 if job.profile and _accepts(pipeline.run, "profile"):
                     kwargs["profile"] = job.profile
+                if job.engine and _accepts(pipeline.run, "engine"):
+                    kwargs["engine"] = job.engine
                 if _accepts(pipeline.run, "should_cancel"):
                     kwargs["should_cancel"] = lambda job=job: job.cancel_requested
                 job.result = pipeline.run(job.recording, job.steps, progress, **kwargs)  # type: ignore[arg-type]

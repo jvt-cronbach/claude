@@ -1,16 +1,15 @@
 {
   "schema": 1,
-  "version": "0.4.4",
+  "version": "0.5.0",
   "commit": "912a46ea54794ac1eee26d02cd22c867ddbed0ad",
-  "date": "2026-12-09",
+  "date": "2026-12-11",
   "notes": [
-    "Rechner bleibt im Call schnell und kühl: Die Verarbeitung der vorigen Aufnahme rechnete bisher während des nächsten Calls mit 5–8 Kernen weiter (Transkription mit halber Kraft, Sprechertrennung ungebremst). Auf Notebooks teilen sich Prozessor und Grafik ein Strom- und Temperaturbudget – Teams ruckelte, der Rechner wurde heiß.",
-    "Neue Standardregel: Auf Rechnern mit Akku pausiert die Verarbeitung, solange ein Call oder eine Aufnahme läuft, und setzt danach von selbst fort; auf PCs ohne Akku läuft sie im Sparmodus (eine Spur, niedrigste Priorität, Windows-Effizienzmodus). Pausiert wird wirklich – auch mitten in Spracherkennung, Transkription und Sprechertrennung.",
-    "„Verarbeitung pausiert, solange ein Call läuft“ steht im Hauptfenster; „Trotzdem jetzt verarbeiten“ (dort und im Tray-Menü) hebt die Pause für den laufenden Call auf. Einstellbar unter Verarbeitung › „Während eines Anrufs“.",
-    "Lange Pausen belegen keinen Speicher mehr: Ein seit 15 Minuten pausierter Arbeitsprozess wird beendet; nach dem Call geht die Transkription an derselben Stelle weiter, fertige Teile werden nicht noch einmal berechnet.",
-    "Weniger Abfragen während der Aufnahme: Gerätewahl und Aufnahme-Ende lesen Geräte und Teams-Sitzungen nur noch alle 5–10 s, wenn sich nichts ändert (bei Änderungen weiter alle 2 s), gemeinsam statt doppelt, ohne jedes Mal alle Prozesse aufzulisten.",
-    "Leichtere Oberfläche während der Aufnahme: kein pulsierender Punkt mehr, Pegelanzeigen ohne Neuberechnung des Layouts, keine Aktualisierung bei minimiertem oder verstecktem Fenster, die Aufnahme-Anzeige nur noch einmal pro Sekunde.",
-    "Neu: Lastmessung ohne Zusatzwerkzeuge – callrec perf --seconds 60 oder „Last messen“ in der Audio-Diagnose zeigt die CPU-Last je CallRecorder-Prozess (App, WebView2, Arbeitsprozesse mit Threads), die größten anderen Prozesse, ob die Verarbeitung pausiert, und ein Ergebnis in einem Satz."
+    "Rückstand begrenzt: Wartet die älteste noch nicht verarbeitete Aufnahme länger als 12 Stunden (Einstellung „Rückstand begrenzen“, 0 = aus), wird bei „Automatisch“ auch während eines Calls im Sparmodus weitergerechnet – eine Spur, niedrigste Priorität, Windows-Effizienzmodus, im Mittel höchstens zwei Kerne –, bis der Rückstand wieder unter der Grenze liegt. Ohne Call und am Netzteil wird wie bisher mit voller Kraft abgearbeitet.",
+    "Hinweis auf wartende Aufnahmen: Übersicht und Tray zeigen „3 Aufnahmen warten, die älteste seit 14 h“ mit „Jetzt verarbeiten“; einmal am Tag eine Benachrichtigung, solange die Grenze überschritten ist. Wer „Anhalten“ gewählt hat, behält die Pause – dann gilt nur der Hinweis.",
+    "Nichts geht durch das automatische Löschen verloren: Eine Aufnahme, deren Löschfrist in weniger als zwei Tagen erreicht ist, wird vorgezogen und auch während eines Calls verarbeitet (eine Spur), in jeder Einstellung. In der Wochensimulation erreicht so selbst in ungünstigen Wochen keine Aufnahme unverarbeitet die Löschfrist.",
+    "Versuch (optional): Transcribe 2 Nano von Cohere (offenes Modell, Apache 2.0) als zweite Erkennung neben Whisper. Nicht Teil der normalen Installation: „Versuch: Transcribe 2 Nano einrichten“ in den Einstellungen bzw. callrec asr install nano zeigt vorher, was geladen wird (etwa 150 MB Pakete, 0,9 GB Modell), prüft die Dateien und erlaubt die Auswahl erst nach bestandenem Selbsttest. „Versuch entfernen“ stellt den vorherigen Stand her.",
+    "Whisper bleibt der Standard und wird nie automatisch ersetzt. Versagt Nano bei einer Aufnahme (Fehler, keine Wörter, fehlende Wort-Zeitstempel), transkribiert Whisper sie automatisch; Transkript und Meldung sagen, welche Erkennung es war. Glossar und Zusatzkontext wirken bei Nano nicht, die Korrekturliste schon.",
+    "Vergleich auf dem eigenen PC: „Whisper und Nano vergleichen“ (bzw. callrec benchmark --engines) misst beide Erkennungen auf Ausschnitten eigener Aufnahmen – Geschwindigkeit, Speicherbedarf, gleiche Wörter und die Abweichungen nebeneinander (nur auf dem Bildschirm, nirgends gespeichert) – und fasst das Ergebnis in einem Satz zusammen. „Mit Nano neu transkribieren (als neue Version)“ macht den Vergleich an einem ganzen Gespräch im Versionswechsler."
   ],
   "python": ">=3.12,<3.14"
 }

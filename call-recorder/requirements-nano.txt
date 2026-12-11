@@ -1,0 +1,31 @@
+# Versuch „Transcribe 2 Nano“ (Cohere, Apache 2.0): NICHT Teil der normalen Installation.
+# Wird nur über Einstellungen → „Versuch: Transcribe 2 Nano einrichten“ bzw. `callrec asr install nano`
+# installiert (mit -c constraints-win.txt) und über „Versuch entfernen“ wieder deinstalliert.
+# Weg: Hugging Face Transformers (Modell „cohere_asr_v2“, seit 5.27.0) auf PyTorch (CPU), torchaudio für die
+# Wort-Zeitstempel (forced_align). Ein offizieller ONNX-/sherpa-onnx-Weg existierte bei der Einrichtung nicht.
+# Alle Pakete sind NEU in der Umgebung: kein bereits installiertes Paket wird dabei verändert (das prüft
+# die Einrichtung vorher mit pip --dry-run). Aufgelöst mit uv pip compile --python-platform windows für
+# Python 3.12 und 3.13 gegen requirements.txt + constraints-win.txt; Wheels mit
+# pip download --platform win_amd64 --python-version 3.12/3.13 --only-binary=:all: --no-deps geprüft.
+transformers==5.27.1
+torch==2.15.0
+torchaudio==2.11.1
+sentencepiece==0.2.3
+safetensors==0.8.0
+kernels==0.19.1
+regex==2026.11.25
+typer==0.29.3
+annotated-doc==0.0.7
+rich==15.0.0
+markdown-it-py==4.3.0
+mdurl==0.1.2
+pygments==2.21.0
+shellingham==1.5.4
+tomlkit==0.15.3
+sympy==1.14.0
+mpmath==1.3.0
+networkx==3.7
+jinja2==3.1.6
+markupsafe==3.0.4
+setuptools==84.2.1
+colorama==0.4.6
