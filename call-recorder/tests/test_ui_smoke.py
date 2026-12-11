@@ -609,7 +609,16 @@ def test_retranscribe_dialog_offers_the_profiles(root, tmp_path: Path):
         find(win, ttk.Button, "Neu transkribieren").invoke()
 
     root.after(100, answer)
-    assert dialogs.ask_retranscribe(root, rec, []) == ("auto", None, "genau")
+    assert dialogs.ask_retranscribe(root, rec, []) == ("auto", None, "genau", None)
+
+    def nano() -> None:  # 0.5: the engine box only while the Transcribe 2 Nano experiment is ready
+        win = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)][-1]
+        radios = [w for w in walk(win) if isinstance(w, ttk.Radiobutton)]
+        next(r for r in radios if str(r.cget("text")).startswith("Transcribe 2 Nano (Versuch)")).invoke()
+        find(win, ttk.Button, "Neu transkribieren").invoke()
+
+    root.after(100, nano)
+    assert dialogs.ask_retranscribe(root, rec, [], engines=True) == ("auto", None, None, "nano")
 
 
 def test_review_bulk_suggestions_explanation_and_profile_stats(root, tmp_path: Path):
