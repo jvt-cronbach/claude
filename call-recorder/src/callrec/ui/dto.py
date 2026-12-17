@@ -291,8 +291,13 @@ def update_data(res: Any, busy: str, install_info: dict[str, Any]) -> dict[str, 
 # home
 # ---------------------------------------------------------------------------
 def event_key(ev: Any) -> str:
-    """Stable id of an event for the page (an index would point to another event after a refresh)."""
-    return f"{ev.id}|{ev.start.isoformat()}"
+    """Stable id of an event for the page (an index would point to another event after a refresh).
+    The start in UTC: the same instance keeps its key whichever zone Graph/the cache/the all-day
+    conversion gave it (Prefer header honoured or not, all-day entries at local midnight)."""
+    from datetime import UTC
+
+    start = ev.start.astimezone(UTC) if ev.start.tzinfo is not None else ev.start
+    return f"{ev.id}|{start.isoformat()}"
 
 
 def calendar_events(events: list[Any], source: str, message: str, is_current: Any, now: datetime | None = None) -> dict[str, Any]:

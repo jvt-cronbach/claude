@@ -103,8 +103,9 @@ class CalendarRefresher:
         if not reasons:
             return max(1.0, min(TICK_S, self._next_due - now_mono))
         st = self.service.status
-        forced = any(r not in ("regelmäßig",) for r in reasons)
-        if not forced and st.ok is False and st.retry_at is not None and now_wall < st.retry_at:
+        # Microsoft asked to wait (Retry-After): honoured for every reason - a window shown again and again
+        # or a suspected call must not hammer a throttled Graph (the start of a recording asks on its own)
+        if st.ok is False and st.retry_at is not None and now_wall < st.retry_at:
             self._next_due = now_mono + max(1.0, (st.retry_at - now_wall).total_seconds())
             return max(1.0, min(TICK_S, self._next_due - now_mono))
         self.last_reason = ", ".join(dict.fromkeys(reasons))

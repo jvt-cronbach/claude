@@ -218,13 +218,17 @@ function calProblem(cal) {
 function heroIdle() {
   const cal = curCal();
   const events = (cal && cal.events) || [];
-  const auto = cal && !cal.stale ? (events.find(e => e.current) || events.find(e => !e.past) || null) : null;
+  // pre-selected only: a real meeting running now (or starting within the tolerance) - never one that starts
+  // in hours or ended hours ago (that would name an ad-hoc call and give it the wrong participants); a list
+  // of today that could not be refreshed still pre-selects it (shown with its "Stand", warned at the start)
+  const auto = cal ? (events.find(e => e.current) || null) : null;
   const picked = S.calPick ? (events.find(e => e.key === S.calPick) || null) : auto;
+  const next = !picked ? events.find(e => !e.past && !e.note && parseDate(e.start) > Date.now()) : null;
   if (!cal || !cal.connected || !picked) {
     return h`<section class="card hero" aria-labelledby="h-now">
       <div class="hero-top"><div class="grow"><div class="eyebrow">Aufnehmen</div>
         <h2 id="h-now">Bereit für den nächsten Call</h2>
-        <p class="muted max-60 mt-2">${!cal ? "Termine werden geladen …" : cal.connected ? (cal.problem ? (events.length ? "Der Kalender ist nicht aktuell – ein Termin lässt sich trotzdem wählen; sonst ohne Termin starten und den Termin später zuordnen." : "Ohne Termin starten – den Termin später über „Termin zuordnen“ zuweisen.") : (cal.message || "Kein laufender oder kommender Termin heute.")) : "Ohne Outlook-Kalender werden Titel und Teilnehmende beim Start eingetippt. Mit Kalender heißt jede Aufnahme wie der Termin, und die Sprechererkennung kennt die Teilnehmenden."}</p></div>
+        <p class="muted max-60 mt-2">${!cal ? "Termine werden geladen …" : cal.connected ? (cal.problem ? (events.length ? "Der Kalender ist nicht aktuell – ein Termin lässt sich trotzdem wählen; sonst ohne Termin starten und den Termin später zuordnen." : "Ohne Termin starten – den Termin später über „Termin zuordnen“ zuweisen.") : (cal.message || (next ? `Zurzeit läuft kein Termin. Als Nächstes: ${next.subject} um ${hm(parseDate(next.start))} – zum Aufnehmen unter „Anderer Termin“ wählen.` : events.length ? "Zurzeit läuft kein Termin – einen unter „Anderer Termin“ wählen oder ohne Termin starten." : "Kein laufender oder kommender Termin heute."))) : "Ohne Outlook-Kalender werden Titel und Teilnehmende beim Start eingetippt. Mit Kalender heißt jede Aufnahme wie der Termin, und die Sprechererkennung kennt die Teilnehmenden."}</p></div>
         ${events.length ? eventMenu(events) : ""}</div>
       ${calProblem(cal)}
       <div class="hero-actions">${btn("Aufnahme ohne Termin starten …", { cls: "btn-record btn-lg", icon: "rec", act: "start", attrs: data({ choice: "manual" }) })}

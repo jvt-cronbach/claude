@@ -9,15 +9,20 @@
   and is ignored);
 * every failed refresh is recorded with its kind (``signin``, ``network``, ``throttled``, ``forbidden``,
   ``server``, ``error``) and a German reason, and the views say so ("Stand: Mo 14:02 – …");
-* a snapshot older than :data:`STALE_AFTER` after a failed refresh is *stale*: shown with its age,
-  never used to name a new recording (:meth:`suggest` falls back to "Ohne Termin");
-* one refresh at a time (a caller that waited for a running refresh takes its result).
+* a snapshot older than :data:`STALE_AFTER` after a failed refresh is *stale*: shown with its age and a
+  warning. Only events of another day never name a new recording; today's events from a failed refresh
+  still do when they match the time window (offline for an hour in the train), with the "Stand" as a
+  warning in the start dialog;
+* one refresh at a time (a caller that waited for a running refresh takes its result); the start of a
+  recording waits for it at most :data:`START_WAIT_S` (a hanging network must not hold the start dialog).
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -40,6 +45,8 @@ log = logging.getLogger(__name__)
 
 STALE_AFTER = timedelta(minutes=15)  # after a failed refresh: older than this = "stale" (shown with its age)
 FRESH_FOR = timedelta(minutes=5)  # today(): a successful snapshot of today younger than this is reused
+RETRY_FAILED_AFTER = timedelta(seconds=60)  # today(): no new attempt this soon after a failed one
+START_WAIT_S = 5.0  # suggest(): wait at most this long for the refresh, then use today's snapshot
 WEEKDAYS = ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So")
 NO_EVENT_HINT = "Ohne Termin starten – den Termin später über „Termin zuordnen“ zuweisen."
 
@@ -241,11 +248,14 @@ class CalendarService:
                          "events": [e.to_dict() for e in snap.events]})
         try:
             self.cache_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.cache_file.with_suffix(".tmp")
+            # own temp name per process/thread: the CLI (``callrec event``) may write at the same time
+            tmp = self.cache_file.with_name(f"{self.cache_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self.cache_file)
-        except OSError:
-            log.exception("Kalender-Cache konnte nicht geschrieben werden")
+        except OSError as exc:
+            log.warning("Kalender-Cache konnte nicht geschrieben werden: %s", exc)
+            with contextlib.suppress(OSError, UnboundLocalError):
+                tmp.unlink()
 
     def _load(self) -> None:
         if self._loaded:
@@ -283,13 +293,16 @@ class CalendarService:
             raise RuntimeError(view.status.reason or "Kalender nicht verfügbar")
         return list(view.events)
 
-    def refresh(self, trigger: str = "") -> DayView:
+    def refresh(self, trigger: str = "", wait: bool = True) -> DayView:
         """Fetch today's events from Graph now (one refresh at a time; a caller that waited for a
-        running refresh gets its result). Never raises: the outcome is in the view and :attr:`status`."""
+        running refresh gets its result). Never raises: the outcome is in the view and :attr:`status`.
+        ``wait=False``: while another refresh runs, return the current view at once (detection thread)."""
         if self.source is None:
             return self.view()
         seq = self._seq
-        with self._refresh_lock:
+        if not self._refresh_lock.acquire(blocking=wait):
+            return self.view()
+        try:
             if self._seq != seq:  # another refresh finished while this one waited
                 return self.view()
             now = self.clock()
@@ -322,6 +335,8 @@ class CalendarService:
                     st.failures = 0
                     self._save()
             self._seq += 1
+        finally:
+            self._refresh_lock.release()
         view = self.view()
         for fn in list(self.listeners):
             try:
@@ -330,9 +345,10 @@ class CalendarService:
                 log.exception("Kalender-Beobachter fehlgeschlagen")
         return view
 
-    def today(self, max_age: timedelta = FRESH_FOR, trigger: str = "") -> DayView:
+    def today(self, max_age: timedelta = FRESH_FOR, trigger: str = "", wait: bool = True) -> DayView:
         """Today's view; refreshes first unless a successful snapshot of today is younger than
-        ``max_age`` (or Microsoft asked to wait: throttled)."""
+        ``max_age`` (or Microsoft asked to wait: throttled, or a refresh failed just now - every page
+        load must not wait for a blocked network again)."""
         if self.source is None:
             return self.view()
         now = self.clock()
@@ -342,9 +358,12 @@ class CalendarService:
             fresh = (snap is not None and st.ok is True and snap.day == self.local_date(now)
                      and timedelta(0) <= now - snap.fetched_at <= max_age)
             waiting = st.ok is False and st.retry_at is not None and now < st.retry_at
-        if fresh or waiting:
+            just_failed = (st.ok is False and st.last_fail_at is not None
+                           and timedelta(0) <= now - st.last_fail_at < RETRY_FAILED_AFTER
+                           and snap is not None and snap.day == self.local_date(now))
+        if fresh or waiting or just_failed:
             return self.view(now)
-        return self.refresh(trigger or "today")
+        return self.refresh(trigger or "today", wait=wait)
 
     def view(self, now: datetime | None = None) -> DayView:
         """Today's events from the snapshot (no network): only if the snapshot is of today."""
@@ -403,25 +422,45 @@ class CalendarService:
         now = self.clock()
         return self.source.calendar_view(now - timedelta(hours=hours_back), now + timedelta(hours=hours_ahead))
 
+    def _refresh_for_start(self) -> tuple[DayView, bool]:
+        """(view, finished): refresh now, but wait at most :data:`START_WAIT_S` - a refresh hanging on
+        the network (VPN, captive portal, a refresh already running) must not hold the start dialog.
+        It goes on in the background and updates the lists when it ends."""
+        box: list[DayView] = []
+        t = threading.Thread(target=lambda: box.append(self.refresh("start")), name="calendar-start", daemon=True)
+        t.start()
+        t.join(START_WAIT_S)
+        if box:
+            return box[0], True
+        log.warning("Kalender antwortet nicht innerhalb von %.0f s - Start mit dem Stand des Zwischenspeichers",
+                    START_WAIT_S)
+        return self.view(), False
+
     def suggest(self) -> Suggestion:
         """The event for a new recording, refreshed at the time of use (before the start dialog).
 
-        A stale calendar never names the recording: then "Ohne Termin" with the reason."""
+        Only events of today's local day that run now (within the tolerances) name the recording. When
+        the refresh failed (or took too long), today's snapshot is still used - shown with its "Stand" as
+        a warning; a snapshot of another day never ("Ohne Termin" with the reason)."""
         if self.source is None:
             return Suggestion(None, [], "Bitte Titel und Teilnehmende eingeben oder .ics importieren.")
+        v, finished = self._refresh_for_start()
         now = self.clock()
-        v = self.refresh("start")
-        if v.stale:
-            return Suggestion(None, [], (v.message + " " + NO_EVENT_HINT).strip(), "manual", stale=True)
-        ev = select_current_event(v.events, now, self.tol_before, self.tol_after)
+        ev = select_current_event(v.events, now, self.tol_before, self.tol_after)  # v.events: only today's
         if ev is not None and self.usable_for_new_recording(ev, now):
-            if v.ok:
+            if v.ok and finished and not v.stale:
                 return Suggestion(ev, ev.participants(), source="graph")
-            return Suggestion(ev, ev.participants(), v.message, "cache")
-        if v.ok:
+            note = v.message or (f"Stand: {v.stand} – der Kalender antwortet gerade nicht." if v.stand else "")
+            return Suggestion(ev, ev.participants(),
+                              (note + " Termin aus dem Zwischenspeicher – bitte Titel und Teilnehmende prüfen.")
+                              .strip(), "cache")
+        if v.ok and finished and not v.stale:
             return Suggestion(None, [], "Kein laufender Termin im Kalender gefunden.", source="graph")
-        return Suggestion(None, [], (v.message + " Bitte Titel und Teilnehmende eingeben oder .ics importieren.")
-                          .strip())
+        if not v.events:  # nothing usable of today: say why
+            return Suggestion(None, [], ((v.message or "Kalender nicht verfügbar.") + " " + NO_EVENT_HINT).strip(),
+                              "manual", stale=True)
+        return Suggestion(None, [], (v.message + " Kein laufender Termin im Zwischenspeicher. " + NO_EVENT_HINT)
+                          .strip(), "manual", stale=True)
 
     def candidates(self) -> tuple[list[CalendarEvent], str, str]:
         """(all of today's events best first, info text, source) for the event picker of the main window.
@@ -454,7 +493,7 @@ class CalendarService:
     def upcoming_online_meetings(self, horizon: timedelta = timedelta(hours=2)) -> list[CalendarEvent]:
         """Today's online meetings for the calendar-based reminder (refreshes when older than 5 min;
         never events of another day)."""
-        v = self.today(trigger="reminder")
+        v = self.today(trigger="reminder", wait=False)  # detection thread: never queue behind a refresh
         return [e for e in v.events if e.is_online and not e.is_cancelled and not e.declined]
 
     def events_for_recording(self, start: datetime, end: datetime) -> list[CalendarEvent]:

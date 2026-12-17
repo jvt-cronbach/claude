@@ -1247,6 +1247,9 @@ class MainWindow:
             ev = self._events[values.index(choice)]
         except (ValueError, IndexError):
             return None
+        if self._calendar_stale or self._event_source == "cache":  # a list of today that could not be refreshed
+            return Suggestion(ev, ev.participants(), "Der Kalender ist nicht aktuell – bitte Titel und Teilnehmende "
+                              "prüfen.", "cache", stale=self._calendar_stale)
         return Suggestion(ev, ev.participants(), source=self._event_source if self._event_source != "manual" else "graph")
 
     def open_event_picker(self, _e: Any = None) -> str:
@@ -1298,8 +1301,9 @@ class MainWindow:
             self._calendar_stale = bool(view().stale) if callable(view) and source != "manual" else False
         except Exception:
             self._calendar_stale = False
-        # a selection from another day (or from a list that could not be refreshed) is never kept
-        previous = "" if new_day or self._calendar_stale else self.event_var.get()
+        # a selection from another day is never kept (the list holds only today's events; a list of today
+        # that could not be refreshed keeps the selection - the start dialog warns with its "Stand")
+        previous = "" if new_day else self.event_var.get()
         self._events = list(events)
         self._event_source = source
         from datetime import UTC, datetime
@@ -1310,7 +1314,6 @@ class MainWindow:
         # pre-select only a real meeting running now (never a blocker/all-day entry or a past meeting)
         is_current = getattr(self.controller.calendar, "is_current", None)
         current = bool(self._events) and (is_current(self._events[0]) if callable(is_current) else True)
-        current = current and not self._calendar_stale  # stale: "Ohne Termin" by default
         self.event_var.set(previous if previous in labels else (labels[0] if current else MANUAL_EVENT))
         consent = ("Vor dem Start kommt immer die Frage vor der Aufnahme (Titel/Teilnehmende dort änderbar)."
                    if getattr(getattr(self.cfg, "consent", None), "mode", "") == "ask" else

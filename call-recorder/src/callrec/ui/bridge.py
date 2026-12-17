@@ -226,6 +226,7 @@ class Bridge:
 
         core = _core(self)
         sugg: Suggestion | None = None
+        moved = ""
         if choice == "manual":
             sugg = Suggestion(None, [], "Ohne Termin – Titel und Teilnehmende eingeben.", "manual")
         elif (isinstance(choice, int) and not isinstance(choice, bool)) or (isinstance(choice, str) and choice):
@@ -241,13 +242,24 @@ class Bridge:
                 ev = next((e for e in events if event_key(e) == choice), None)
                 if ev is None and hasattr(cal, "view"):  # the list changed since the page drew it
                     view = cal.view()
-                    ev = next((e for e in cal.ranked(view) if event_key(e) == choice), None)
+                    today_events = cal.ranked(view)
+                    ev = next((e for e in today_events if event_key(e) == choice), None)
+                    if ev is None:  # moved since the page drew it: the same meeting (same id), if unambiguous
+                        eid = choice.rsplit("|", 1)[0]
+                        same = [e for e in today_events if eid and e.id == eid]
+                        if len(same) == 1:
+                            ev = same[0]
+                            moved = (f"Der Termin „{ev.subject}“ wurde inzwischen geändert (jetzt "
+                                     f"{ev.start.astimezone():%H:%M}–{ev.end.astimezone():%H:%M}) – bitte prüfen.")
             if ev is None:
                 sugg = Suggestion(None, [], "Der gewählte Termin ist nicht in den Terminen von heute. " + NO_EVENT_HINT,
                                   "manual", stale=True)
             elif view is not None and (view.stale or not view.ok):
-                sugg = Suggestion(ev, ev.participants(), view.message + " Bitte Titel und Teilnehmende prüfen.",
+                sugg = Suggestion(ev, ev.participants(),
+                                  (moved + " " + view.message + " Bitte Titel und Teilnehmende prüfen.").strip(),
                                   "cache", stale=bool(view.stale))
+            elif moved:
+                sugg = Suggestion(ev, ev.participants(), moved, "graph", stale=True)
             else:
                 sugg = Suggestion(ev, ev.participants(), source="graph")
 

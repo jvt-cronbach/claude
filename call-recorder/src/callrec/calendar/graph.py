@@ -100,6 +100,7 @@ class GraphAuth:
         tenant_id: str,
         cache_path: Path,
         app_factory: Callable[..., Any] | None = None,
+        timeout: float = 15.0,
     ) -> None:
         if not client_id:
             raise NotSignedIn("Keine Client-ID konfiguriert (calendar.client_id).")
@@ -107,6 +108,10 @@ class GraphAuth:
         self.authority = f"https://login.microsoftonline.com/{tenant_id or 'organizations'}"
         self.cache_path = cache_path
         self._app_factory = app_factory
+        # msal's own HTTP client has NO timeout by default (msal 1.39: timeout=None): a refresh-token
+        # request into a VPN/proxy black hole would hang for ever - holding this lock and the calendar's
+        # "one refresh at a time" lock. Bounded for every request msal makes (discovery, token).
+        self.timeout = timeout
         self._app: Any = None
         self._lock = threading.Lock()  # one token acquisition at a time (shared cache file)
         # diagnostics only (no secrets): when the last access token expires, the last outcome
@@ -125,7 +130,7 @@ class GraphAuth:
 
                 cache = PersistedTokenCache(build_persistence(self.cache_path))
                 self._app = msal.PublicClientApplication(
-                    self.client_id, authority=self.authority, token_cache=cache
+                    self.client_id, authority=self.authority, token_cache=cache, timeout=self.timeout
                 )
         return self._app
 
@@ -334,12 +339,26 @@ def parse_graph_event(item: dict[str, Any]) -> CalendarEvent:
     )
 
 
-def _retry_after(resp: Any) -> float | None:
+def _retry_after(resp: Any, now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> float | None:
+    """Seconds from ``Retry-After`` - delay-seconds or an HTTP-date (RFC 9110), 1 s to 1 h."""
     raw = str((getattr(resp, "headers", None) or {}).get("Retry-After") or "").strip()
-    try:
-        return max(1.0, min(3600.0, float(raw))) if raw else None
-    except ValueError:
+    if not raw:
         return None
+    try:
+        secs = float(raw)
+    except ValueError:
+        from email.utils import parsedate_to_datetime
+
+        try:
+            when = parsedate_to_datetime(raw)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        secs = (when - now()).total_seconds()
+    if secs != secs:  # NaN
+        return None
+    return max(1.0, min(3600.0, secs))
 
 
 def _iso_utc(dt: datetime) -> str:

@@ -160,9 +160,14 @@ def test_todays_cache_is_used_while_young_and_stale_with_its_age_afterwards(tmp_
     s = svc.suggest()
     assert s.event is not None and s.source == "cache" and "Zwischenspeicher (Stand: 10:00)" in s.message
     clock.advance(STALE_AFTER)
-    s = svc.suggest()  # stale: the start dialog defaults to "Ohne Termin" and says why
+    # review 0.5.1: a list of TODAY that is older than 15 min (offline in the train) still names a recording
+    # when the meeting runs now - with its "Stand" as a warning (forcing "Ohne Termin" was an over-correction)
+    s = svc.suggest()
+    assert s.event is not None and s.event.subject == "Kunde Mo" and s.source == "cache" and "Stand: 10:00" in s.message
+    assert svc.view().stale and [e.subject for e in svc.view().events] == ["Kunde Mo"]
+    clock.advance(timedelta(hours=2))  # 12:20: the meeting is over - nothing of the old list is picked
+    s = svc.suggest()
     assert s.event is None and s.stale and "Stand: 10:00" in s.message and "Termin zuordnen" in s.message
-    assert [e.subject for e in svc.view().events] == ["Kunde Mo"]  # still shown (marked stale) for today
 
 
 def test_one_refresh_at_a_time(tmp_path: Path):
@@ -440,7 +445,9 @@ def test_an_event_of_another_day_never_names_a_recording(tmp_path: Path):
     ctl.stop()
 
 
-def test_stale_calendar_start_defaults_to_no_event(tmp_path: Path):
+def test_stale_calendar_of_today_still_names_a_running_meeting_with_a_warning(tmp_path: Path):
+    """Review 0.5.1: offline for a while, the list of today is 20 min old, the meeting runs now: the hotkey
+    start names it (with its participants) and the start dialog says how old the list is."""
     svc, g, clock = make(tmp_path, MON + timedelta(hours=1))
     svc.refresh()
     g.fail = GraphNetworkError("offline")
@@ -448,12 +455,30 @@ def test_stale_calendar_start_defaults_to_no_event(tmp_path: Path):
     ctl, ui = controller_for(svc, tmp_path)
     assert ctl.start(None)  # hotkey / tray: the calendar decides - refreshed now, it fails
     asked = ui.asked[-1]
-    assert asked.event is None and asked.stale and "Stand: 10:00" in asked.message
+    assert asked.event is not None and asked.event.subject == "Kunde Mo" and asked.source == "cache"
+    assert "Stand: 10:00" in asked.message
     from callrec.ui.startflow import start_texts
     from callrec.ui.webui import start_dialog_data
 
     d = start_dialog_data(start_texts("ask", "ollama"), ME, asked)
-    assert "Stand: 10:00" in d["calendar_warning"] and d["title"] == "" and d["participants_text"] == ""
+    assert "Stand: 10:00" in d["calendar_warning"] and d["title"] == "Kunde Mo"
+    ctl.stop()
+
+
+def test_stale_calendar_of_another_day_starts_without_event(tmp_path: Path):
+    svc, g, clock = make(tmp_path, MON + timedelta(hours=1))
+    svc.refresh()
+    g.fail = GraphNetworkError("offline")
+    clock.advance(timedelta(days=1))  # Tuesday 10:00, still offline: Monday's list must not name anything
+    ctl, ui = controller_for(svc, tmp_path)
+    assert ctl.start(None)
+    asked = ui.asked[-1]
+    assert asked.event is None and asked.stale and "Stand: Mo 10:00" in asked.message
+    from callrec.ui.startflow import start_texts
+    from callrec.ui.webui import start_dialog_data
+
+    d = start_dialog_data(start_texts("ask", "ollama"), ME, asked)
+    assert "Stand: Mo 10:00" in d["calendar_warning"] and d["title"] == "" and d["participants_text"] == ""
     ctl.stop()
 
 

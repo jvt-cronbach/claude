@@ -128,7 +128,8 @@ def build_calendar_service(cfg: Config) -> CalendarService:
     if cfg.calendar.client_id.strip():
         from callrec.calendar.graph import GraphAuth, GraphClient
 
-        auth = GraphAuth(cfg.calendar.client_id.strip(), cfg.calendar.tenant_id.strip(), paths.token_cache_file())
+        auth = GraphAuth(cfg.calendar.client_id.strip(), cfg.calendar.tenant_id.strip(), paths.token_cache_file(),
+                         timeout=_msal_timeout(cfg))
         source = GraphClient(auth.token_silent, timeout=cfg.calendar.request_timeout_s, auth=auth)
     return CalendarService(
         source,
@@ -139,10 +140,19 @@ def build_calendar_service(cfg: Config) -> CalendarService:
     )
 
 
+def _msal_timeout(cfg: Config) -> float:
+    """Timeout of each request msal makes (token refresh, discovery): a little above Graph's own."""
+    try:
+        return max(5.0, min(60.0, float(cfg.calendar.request_timeout_s) * 2))
+    except (TypeError, ValueError):
+        return 15.0
+
+
 def graph_auth(cfg: Config):  # type: ignore[no-untyped-def]
     from callrec.calendar.graph import GraphAuth
 
-    return GraphAuth(cfg.calendar.client_id.strip(), cfg.calendar.tenant_id.strip(), paths.token_cache_file())
+    return GraphAuth(cfg.calendar.client_id.strip(), cfg.calendar.tenant_id.strip(), paths.token_cache_file(),
+                     timeout=_msal_timeout(cfg))
 
 
 def perform_handoff(cfg: Config, rec, expected_sha256: str | None = None, note=None):  # type: ignore[no-untyped-def]

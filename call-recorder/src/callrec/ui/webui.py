@@ -39,7 +39,7 @@ ERROR_WORDS = ("nicht möglich", "fehlgeschlagen", "Problem", "ungültig", "Acht
 class Events:
     """Python -> page. ``emit`` never blocks; coalesces the frequent kinds (state, levels)."""
 
-    COALESCE = {"state", "indicator", "status"}
+    COALESCE = {"state", "indicator", "status", "calendar"}  # calendar: only the latest list matters
 
     def __init__(self) -> None:
         self._q: queue.Queue[tuple[str, str, Any] | None] = queue.Queue()

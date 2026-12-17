@@ -579,7 +579,8 @@ async function overflow(p) {
     const prob = await p.textContent(".hero [data-testid=cal-problem]");
     check(prob.includes("abgelaufen"), `Grund sichtbar (${prob})`);
     check(await p.$(".hero [data-testid=cal-problem] [data-key=login]") !== null, "„Erneut bei Microsoft anmelden“ im Startbereich");
-    check((await p.textContent(".hero")).includes("Aufnahme ohne Termin starten"), "veraltet: kein vorausgewählter Termin");
+    // review 0.5.1: a list of TODAY that could not be refreshed still pre-selects the meeting starting now (with the problem shown)
+    check(await p.$(`.hero [data-act=start][data-choice="${fix.calendar_signin.events[0].key}"]`) !== null, "veraltet, aber von heute: laufender Termin vorausgewählt");
     await shot(p, "calendar_signin_1366x768_light");
     await p.click(".hero [data-testid=cal-problem] [data-key=login]");
     await p.waitForTimeout(100);
@@ -602,6 +603,10 @@ async function overflow(p) {
     await p.waitForFunction(() => document.querySelector(".snack") && document.querySelector(".snack").textContent.includes("Termine aktualisiert –"));
     check(await p.$("[data-testid=cal-problem]") === null, "nach Erfolg kein Hinweis mehr");
     check((await p.textContent("#main")).includes(todaySubject), "Termin von heute sichtbar");
+    // review 0.5.1: a meeting that starts later (here in 30 min) is never pre-selected for a call now
+    const heroChoices = await p.$$eval(".hero [data-act=start]", els => els.map(e => e.dataset.choice));
+    check(heroChoices.length > 0 && heroChoices.every(c => c === "manual"), `kommender Termin nicht vorausgewählt (${heroChoices})`);
+    check((await p.textContent(".hero")).includes("Als Nächstes: " + todaySubject), "kommender Termin als Hinweis genannt");
     // hidden window (days in the tray): a push while hidden is drawn when shown, and shown = reload
     await p.evaluate(() => {
       Object.defineProperty(document, "hidden", { configurable: true, get: () => true });

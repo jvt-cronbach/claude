@@ -676,7 +676,7 @@ def test_classic_delete_scopes_pin_and_multi_select(world: World, monkeypatch):
 
 def test_classic_window_lists_the_new_day_and_drops_yesterdays_selection(world: World, monkeypatch):
     """0.5.1: the app ran over night - the picker refreshes on the day change, never keeps yesterday's pick,
-    and with a stale calendar nothing is pre-selected; the button reports success or failure."""
+    a stale list of today keeps the running meeting with a warning; the button reports success or failure."""
     w = world
     clock = {"now": NOW}
     fail: dict[str, BaseException | None] = {"exc": None}
@@ -705,7 +705,11 @@ def test_classic_window_lists_the_new_day_and_drops_yesterdays_selection(world: 
     clock["now"] += timedelta(minutes=30)
     w.win.event_btn.invoke()  # "Termine aktualisieren"
     w.pump(lambda: "Termine nicht aktualisiert" in w.win.msg_var.get())
-    assert w.win.event_var.get().startswith("Ohne Termin")  # stale: nothing pre-selected
+    # review 0.5.1: today's list that could not be refreshed keeps the running meeting (the start dialog warns)
+    assert "Termin 1" in w.win.event_var.get()
+    sugg = w.win.selected_suggestion()
+    assert sugg is not None and sugg.event is not None and sugg.event.id == "d1" and sugg.source == "cache"
+    assert "nicht aktuell" in sugg.message
     fail["exc"] = None
     w.win.event_btn.invoke()
     w.pump(lambda: "Termine aktualisiert – 1 Termin(e) heute." in w.win.msg_var.get())
