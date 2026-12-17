@@ -109,6 +109,12 @@ class FlowFrame(ttk.Frame):
             self.configure(height=h)
 
 
+def datetime_today() -> Any:
+    from datetime import date
+
+    return date.today()
+
+
 class MainWindow:
     POLL_MS = 250
     LIST_REFRESH_S = 20.0
@@ -136,6 +142,8 @@ class MainWindow:
         self._text_keys: dict[str, tuple[str, float]] = {}
         self._events: list[Any] = []
         self._event_source = "manual"
+        self._calendar_day: Any = None  # local day the event picker was filled for
+        self._calendar_stale = False
         self._seen_jobs: set[int] = set()
         self._msg_action: Callable[[], object] | None = None
         self._summary_test: tuple[str, bool] | None = None
@@ -1062,7 +1070,9 @@ class MainWindow:
             now = time.monotonic()
             if self.visible and now - self._last_list_refresh > self.LIST_REFRESH_S:
                 self.refresh_list()
-            if self.visible and not self.controller.is_recording and now - self._last_calendar > self.CALENDAR_REFRESH_S:
+            # 0.5.1: also right after the local day changed (the list must never show another day's events)
+            if self.visible and not self.controller.is_recording and (
+                    now - self._last_calendar > self.CALENDAR_REFRESH_S or self._calendar_day != self._today()):
                 self.refresh_calendar()
         except tk.TclError:
             log.debug("Tick nach Schließen", exc_info=True)
@@ -1263,11 +1273,17 @@ class MainWindow:
             self.app.start_recording(self.selected_suggestion())
         self._update_record_panel()
 
+    def _today(self) -> Any:
+        cal = self.controller.calendar
+        return cal.local_date() if hasattr(cal, "local_date") else datetime_today()
+
     def refresh_calendar(self, force: bool = False) -> None:
         if self.controller.is_recording and not force:
             return
         self._last_calendar = time.monotonic()
+        self._calendar_day = self._today()
         self.event_info.set("Termine werden geladen …")
+        self._calendar_forced = force
         self.bg(self.controller.calendar.candidates, self._apply_calendar, "calendar")
 
     def _apply_calendar(self, res: Any) -> None:
@@ -1275,7 +1291,15 @@ class MainWindow:
             events, message, source = [], f"Kalender nicht verfügbar: {res}", "manual"
         else:
             events, message, source = res
-        previous = self.event_var.get()
+        new_day = self._calendar_day != getattr(self, "_shown_day", None)
+        self._shown_day = self._calendar_day
+        view = getattr(self.controller.calendar, "view", None)
+        try:
+            self._calendar_stale = bool(view().stale) if callable(view) and source != "manual" else False
+        except Exception:
+            self._calendar_stale = False
+        # a selection from another day (or from a list that could not be refreshed) is never kept
+        previous = "" if new_day or self._calendar_stale else self.event_var.get()
         self._events = list(events)
         self._event_source = source
         from datetime import UTC, datetime
@@ -1286,6 +1310,7 @@ class MainWindow:
         # pre-select only a real meeting running now (never a blocker/all-day entry or a past meeting)
         is_current = getattr(self.controller.calendar, "is_current", None)
         current = bool(self._events) and (is_current(self._events[0]) if callable(is_current) else True)
+        current = current and not self._calendar_stale  # stale: "Ohne Termin" by default
         self.event_var.set(previous if previous in labels else (labels[0] if current else MANUAL_EVENT))
         consent = ("Vor dem Start kommt immer die Frage vor der Aufnahme (Titel/Teilnehmende dort änderbar)."
                    if getattr(getattr(self.cfg, "consent", None), "mode", "") == "ask" else
@@ -1294,6 +1319,14 @@ class MainWindow:
             message = (f"{len(self._events)} Termin(e) heute" + (", der laufende ist vorausgewählt." if current
                        else " – zurzeit läuft keiner; bitte wählen."))
         self.event_info.set(f"{message} {consent}".strip() if message else consent)
+        if getattr(self, "_calendar_forced", False):  # the button reports success or failure explicitly
+            self._calendar_forced = False
+            failed = isinstance(res, Exception) or source != "graph"
+            if failed:
+                text = "Termine nicht aktualisiert: " + message
+                self.show_message(text, "warn", hints.explain(text))
+            else:
+                self.show_message(f"Termine aktualisiert – {len(self._events)} Termin(e) heute.")
 
     # ------------------------------------------------------------------
     # recordings list

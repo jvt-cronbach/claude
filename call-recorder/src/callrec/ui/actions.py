@@ -101,6 +101,7 @@ class AppActions:
         self.autostop: Any = None  # AutoStopRunner (countdown banner in the main window), set by the app
         self.route: Any = None  # RouteRunner (devices and "Gegenseite wird nicht aufgenommen"), set by the app
         self.detection: Any = None  # DetectionService (started/stopped when the settings are saved)
+        self.calendar_refresher: Any = None  # callrec.calendar.refresher.CalendarRefresher (0.5.1)
         self.housekeeping: Any = None  # Housekeeping (audio watchdog, leftover workers, diagnostics)
         # recordings with an open question or dialog (after-recording question, speaker assignment):
         # never deleted automatically meanwhile (not in the queue, so Controller.is_busy cannot see them)
@@ -730,7 +731,12 @@ class AppActions:
 
                 clear_start_marker()
             # the calendar source depends on calendar.client_id: rebuild it in the shared service
-            self.controller.calendar.source = build_calendar_service(self.cfg).source
+            fresh = build_calendar_service(self.cfg)
+            self.controller.calendar.source = fresh.source
+            self.controller.calendar.auth = getattr(fresh, "auth", None)
+            refresher = getattr(self, "calendar_refresher", None)
+            if refresher is not None:
+                refresher.kick("Einstellungen gespeichert")
             self.ui.show_overlay = self.cfg.ui.show_overlay
             if self.detection is not None:
                 self.detection.apply_config()  # [detection] enabled/mode take effect at once
@@ -759,9 +765,17 @@ class AppActions:
         def worker() -> None:
             try:
                 graph_auth(self.cfg).login_interactive()
+                auth = getattr(self.controller.calendar, "auth", None)
+                if auth is not None:  # the calendar's own MSAL app re-reads the token cache file
+                    auth.needs_reauth, auth.last_error = False, ""
                 me = getattr(self.me_provider, "refresh", lambda: None)()
                 text = f"Angemeldet als {me.display if me else 'unbekannt'}."
                 self.ui.notify("Angemeldet", text)
+                refresher = getattr(self, "calendar_refresher", None)
+                if refresher is not None:
+                    refresher.kick("Anmeldung")
+                elif hasattr(self.controller.calendar, "refresh"):
+                    self.controller.calendar.refresh("Anmeldung")
             except Exception as exc:
                 text = f"Anmeldung fehlgeschlagen: {exc}"
                 self.ui.notify("Anmeldung fehlgeschlagen", str(exc))

@@ -672,3 +672,40 @@ def test_classic_delete_scopes_pin_and_multi_select(world: World, monkeypatch):
     w.win.delete_selected()
     assert "2 Aufnahmen" in asked[-1] and "Behalten" in asked[-1]
     w.pump(lambda: len(w.rows()) == 1)
+
+
+def test_classic_window_lists_the_new_day_and_drops_yesterdays_selection(world: World, monkeypatch):
+    """0.5.1: the app ran over night - the picker refreshes on the day change, never keeps yesterday's pick,
+    and with a stale calendar nothing is pre-selected; the button reports success or failure."""
+    w = world
+    clock = {"now": NOW}
+    fail: dict[str, BaseException | None] = {"exc": None}
+    days = [make_event(f"Termin {d}", id=f"d{d}", start=NOW + timedelta(days=d, minutes=-5), is_online=True)
+            for d in (0, 1)]
+
+    class Src:
+        def calendar_view(self, s, e):
+            if fail["exc"] is not None:
+                raise fail["exc"]
+            return [x for x in days if x.end >= s and x.start <= e]
+
+    w.calendar.source = Src()
+    w.calendar.clock = lambda: clock["now"]
+    w.win.show()
+    w.pump(lambda: any("Termin 0" in v for v in w.win.event_combo.cget("values")))
+    assert "Termin 0" in w.win.event_var.get()
+    clock["now"] = NOW + timedelta(days=1)  # the next morning, the window stayed open
+    w.win._tick()
+    w.pump(lambda: any("Termin 1" in v for v in w.win.event_combo.cget("values")))
+    assert not any("Termin 0" in v for v in w.win.event_combo.cget("values"))
+    assert "Termin 1" in w.win.event_var.get()
+    from callrec.calendar.graph import GraphNetworkError
+
+    fail["exc"] = GraphNetworkError("offline")
+    clock["now"] += timedelta(minutes=30)
+    w.win.event_btn.invoke()  # "Termine aktualisieren"
+    w.pump(lambda: "Termine nicht aktualisiert" in w.win.msg_var.get())
+    assert w.win.event_var.get().startswith("Ohne Termin")  # stale: nothing pre-selected
+    fail["exc"] = None
+    w.win.event_btn.invoke()
+    w.pump(lambda: "Termine aktualisiert – 1 Termin(e) heute." in w.win.msg_var.get())

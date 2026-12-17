@@ -169,7 +169,13 @@ class Controller:
     def _start(self, suggestion: Suggestion | None) -> bool:
         me = self.me_provider()
         if suggestion is None:
-            suggestion = self.calendar.suggest()
+            suggestion = self.calendar.suggest()  # refreshed now (0.5.1: a stale calendar -> "Ohne Termin")
+        else:
+            # 0.5.1: an event picked from a list shown earlier (the page, the main window) never names the
+            # recording or gives it participants when it is not of today
+            vet = getattr(self.calendar, "vet", None)
+            if callable(vet):
+                suggestion = vet(suggestion)
         self._preview_devices(suggestion)
         decision = self.ui.ask_start(suggestion, me)
         if decision is None:

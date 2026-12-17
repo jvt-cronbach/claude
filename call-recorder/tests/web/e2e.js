@@ -564,6 +564,78 @@ async function overflow(p) {
     });
   }
 
+  // 0.5.1: the list of another day is never shown; failures are visible; hidden window; the button; keys
+  await scenario("calendar_new_day_failures_and_button", async check => {
+    const fix = JSON.parse(FIX);
+    const oldSubject = fix.calendar_old_day.events[0].subject, todaySubject = fix.calendar_today.events[0].subject;
+    const p = await page(browser, { extra: "window.__CAL = 'calendar_old_day';" });
+    await p.waitForTimeout(400);
+    const txt = await p.textContent("#main");
+    check(!txt.includes(oldSubject), `Termin eines anderen Tages nie angezeigt (${oldSubject})`);
+    check((await calls(p)).filter(c => c[0] === "get_calendar").length <= 3, "kein Endlos-Nachladen bei falschem Tag");
+    // Python pushes after each refresh: today's list (stale, sign-in broken)
+    await p.evaluate(() => window.cr.emit("calendar", window.__FIX.calendar_signin));
+    await p.waitForSelector("[data-testid=cal-problem]");
+    const prob = await p.textContent(".hero [data-testid=cal-problem]");
+    check(prob.includes("abgelaufen"), `Grund sichtbar (${prob})`);
+    check(await p.$(".hero [data-testid=cal-problem] [data-key=login]") !== null, "„Erneut bei Microsoft anmelden“ im Startbereich");
+    check((await p.textContent(".hero")).includes("Aufnahme ohne Termin starten"), "veraltet: kein vorausgewählter Termin");
+    await shot(p, "calendar_signin_1366x768_light");
+    await p.click(".hero [data-testid=cal-problem] [data-key=login]");
+    await p.waitForTimeout(100);
+    check((await calls(p)).some(c => c[0] === "setup_action" && c[1] === "login"), "Anmelden ruft setup_action login");
+    // an explicit pick from today's (stale) list is sent by key, not by index
+    await p.click("#ev-btn");
+    await p.click("#ev-list .evo");
+    await p.click(".hero [data-act=start]");
+    await p.waitForTimeout(100);
+    const st = (await calls(p)).filter(c => c[0] === "start_recording").pop();
+    check(st && st[1] === fix.calendar_signin.events[0].key, `Start mit Schlüssel (${st && st[1]})`);
+    await p.evaluate(() => window.cr.emit("dialog_close", { id: window.__lastDialog.id }));
+    // the button reports failure, then success
+    await p.evaluate(() => { window.__CALFORCE = "calendar_refreshed_fail"; });
+    await p.click("[data-act=refresh-cal]");
+    await p.waitForSelector(".snack.err");
+    check((await p.textContent(".snack")).includes("Termine nicht aktualisiert"), "Knopf meldet Fehlschlag");
+    await p.evaluate(() => { window.__CALFORCE = "calendar_refreshed_ok"; });
+    await p.click("[data-act=refresh-cal]");
+    await p.waitForFunction(() => document.querySelector(".snack") && document.querySelector(".snack").textContent.includes("Termine aktualisiert –"));
+    check(await p.$("[data-testid=cal-problem]") === null, "nach Erfolg kein Hinweis mehr");
+    check((await p.textContent("#main")).includes(todaySubject), "Termin von heute sichtbar");
+    // hidden window (days in the tray): a push while hidden is drawn when shown, and shown = reload
+    await p.evaluate(() => {
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.cr.emit("calendar", window.__FIX.calendar_outage);
+    });
+    await p.waitForTimeout(150);
+    const before = (await calls(p)).filter(c => c[0] === "get_calendar").length;
+    await p.evaluate(() => {
+      window.__CAL = "calendar_outage";
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await p.waitForSelector(".hero [data-testid=cal-problem]");
+    check((await calls(p)).filter(c => c[0] === "get_calendar").length > before, "beim Zeigen neu geladen");
+    const out = await p.textContent(".hero [data-testid=cal-problem]");
+    check(out.includes("Stand:") && out.includes("nicht erreichbar"), `Ausfall mit Stand sichtbar (${out})`);
+    await shot(p, "calendar_outage_1366x768_light");
+    // stale start dialog says so
+    await p.evaluate(() => { window.__STARTFIX = "start_stale"; });
+    await p.click(".hero [data-act=start]");
+    await p.waitForSelector("#st-calendar-warning");
+    check((await p.textContent("#st-calendar-warning")).includes("Termin zuordnen"), "Startdialog: veraltet, ohne Termin");
+    check((await p.inputValue("#st-title")) === "", "Startdialog: kein Titel aus altem Termin");
+    await p.keyboard.press("Escape");
+    // diagnostics card
+    await p.evaluate(() => window.cr.emit("navigate", { route: "setup" }));
+    await p.waitForSelector("[data-act=cal-diag]");
+    await p.click("[data-act=cal-diag]");
+    await p.waitForSelector("[data-testid=cal-diag]");
+    check((await p.textContent("[data-testid=cal-diag]")).includes("ERNEUTE ANMELDUNG"), "Kalender-Diagnose sichtbar");
+    check(p.__errors.length === 0, `Konsole: ${p.__errors.join("; ")}`);
+  });
+
   await browser.close();
   console.log(JSON.stringify({ results }));
 })();

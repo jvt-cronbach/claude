@@ -92,6 +92,8 @@ class WebCore:
         self.page_ready = threading.Event()
         self.page_hidden = False  # the main page reported document.hidden (minimised / hidden)
         self.event_cache: list[Any] = []
+        self.event_view: Any = None  # the DayView event_cache was built from (0.5.1)
+        self.calendar_refresher: Any = None
         self.pending_route = ""
         self.setup_summary: dict[str, Any] = {"ready": True, "text": "", "open": 0}
         self._audio_item: Any = None
@@ -780,6 +782,8 @@ def _boot(core: WebCore, start_minimized: bool) -> None:
 
     def quit_app() -> None:
         autostop.shutdown()
+        if core.calendar_refresher is not None:
+            core.calendar_refresher.stop()
         if core.detection is not None:
             core.detection.stop()
         if controller.is_recording:
@@ -858,10 +862,16 @@ def _boot(core: WebCore, start_minimized: bool) -> None:
     from callrec.housekeeping import TICK_S, Housekeeping
 
     # a call is probably starting: create the prompt/indicator windows now, so the first show is quick
-    core.detection = build_detection(cfg, controller, core.loop.post, on_call_suspected=windows.precreate)
+    def call_suspected() -> None:
+        windows.precreate()
+        if core.calendar_refresher is not None:  # the prompt that follows names today's event
+            core.calendar_refresher.kick("Call vermutet")
+
+    core.detection = build_detection(cfg, controller, core.loop.post, on_call_suspected=call_suspected)
     actions.detection = core.detection
     if sys.platform == "win32":
         core.detection.apply_config()  # mode "off" (or enabled = false): no thread at all
+    refresher = start_calendar_refresher(core)
     core.housekeeping = Housekeeping(controller, queue, ui.notify, core.detection)
     core.housekeeping.install_backlog()  # 0.5: backlog limit, retention rule, daily notice
     core.housekeeping.on_backlog = lambda d: _show_backlog(ui, d)
@@ -869,6 +879,7 @@ def _boot(core: WebCore, start_minimized: bool) -> None:
     core.housekeeping.start_orphan_check()
 
     def hygiene() -> None:
+        refresher.ensure_running()  # supervised: a refresher that died is restarted (and logged)
         core.housekeeping.tick()
         windows.dispose_idle()
         core.loop.after(int(TICK_S * 1000), hygiene)
@@ -914,7 +925,12 @@ def _boot(core: WebCore, start_minimized: bool) -> None:
         windows.show_main(activate=True)
 
     shown_once = threading.Event()
-    windows.on_show = shown_once.set
+
+    def on_show() -> None:
+        shown_once.set()
+        refresher.kick("Fenster gezeigt")
+
+    windows.on_show = on_show
     if windows.main_visible:
         shown_once.set()
 
@@ -929,6 +945,39 @@ def _boot(core: WebCore, start_minimized: bool) -> None:
             core.loop.post(actions.quit)
 
     threading.Thread(target=watchdog, name="page-watchdog", daemon=True).start()
+
+
+def start_calendar_refresher(core: WebCore) -> Any:
+    """0.5.1: keeps today's calendar current independent of the detection mode, Teams and the window;
+    every refresh is pushed to the page ("calendar"); a broken sign-in is told once a day and shows in
+    the setup checklist."""
+    from callrec.calendar.refresher import CalendarRefresher
+    from callrec.ui.bridge import calendar_payload
+
+    cal = core.controller.calendar
+    seen = {"signin": False}
+
+    def reauth(text: str) -> None:
+        core.ui.notify("Microsoft-Anmeldung nicht möglich", f"{text} Bis dahin werden die Termine nicht aktualisiert.")
+
+    def changed(view: Any) -> None:
+        core.events.emit("calendar", calendar_payload(core, view))
+        broken = view.ok is False and view.status.kind == "signin"
+        if broken != seen["signin"]:  # the setup checklist reflects a broken / repaired sign-in
+            seen["signin"] = broken
+            threading.Thread(target=core.run_checks, name="checks", daemon=True).start()
+
+    cal.listeners.append(changed)
+    sleep_clock = None
+    if sys.platform == "win32":
+        from callrec.detection import SleepClock
+
+        sleep_clock = SleepClock()
+    refresher = CalendarRefresher(cal, on_reauth=reauth, sleep_clock=sleep_clock)
+    core.calendar_refresher = refresher
+    core.actions.calendar_refresher = refresher
+    refresher.start()
+    return refresher
 
 
 class LivePacer:

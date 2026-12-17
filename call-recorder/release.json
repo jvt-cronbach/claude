@@ -1,15 +1,14 @@
 {
   "schema": 1,
-  "version": "0.5.0",
+  "version": "0.5.1",
   "commit": "a8c7d89e9a585f282eb0615ca87e65649eac821f",
-  "date": "2026-12-11",
+  "date": "2026-12-17",
   "notes": [
-    "Rückstand begrenzt: Wartet die älteste noch nicht verarbeitete Aufnahme länger als 12 Stunden (Einstellung „Rückstand begrenzen“, 0 = aus), wird bei „Automatisch“ auch während eines Calls im Sparmodus weitergerechnet – eine Spur, niedrigste Priorität, Windows-Effizienzmodus, im Mittel höchstens zwei Kerne –, bis der Rückstand wieder unter der Grenze liegt. Ohne Call und am Netzteil wird wie bisher mit voller Kraft abgearbeitet.",
-    "Hinweis auf wartende Aufnahmen: Übersicht und Tray zeigen „3 Aufnahmen warten, die älteste seit 14 h“ mit „Jetzt verarbeiten“; einmal am Tag eine Benachrichtigung, solange die Grenze überschritten ist. Wer „Anhalten“ gewählt hat, behält die Pause – dann gilt nur der Hinweis.",
-    "Nichts geht durch das automatische Löschen verloren: Eine Aufnahme, deren Löschfrist in weniger als zwei Tagen erreicht ist, wird vorgezogen und auch während eines Calls verarbeitet (eine Spur), in jeder Einstellung. In der Wochensimulation erreicht so selbst in ungünstigen Wochen keine Aufnahme unverarbeitet die Löschfrist.",
-    "Versuch (optional): Transcribe 2 Nano von Cohere (offenes Modell, Apache 2.0) als zweite Erkennung neben Whisper. Nicht Teil der normalen Installation: „Versuch: Transcribe 2 Nano einrichten“ in den Einstellungen bzw. callrec asr install nano zeigt vorher, was geladen wird (etwa 150 MB Pakete, 0,9 GB Modell), prüft die Dateien und erlaubt die Auswahl erst nach bestandenem Selbsttest. „Versuch entfernen“ stellt den vorherigen Stand her.",
-    "Whisper bleibt der Standard und wird nie automatisch ersetzt. Versagt Nano bei einer Aufnahme (Fehler, keine Wörter, fehlende Wort-Zeitstempel), transkribiert Whisper sie automatisch; Transkript und Meldung sagen, welche Erkennung es war. Glossar und Zusatzkontext wirken bei Nano nicht, die Korrekturliste schon.",
-    "Vergleich auf dem eigenen PC: „Whisper und Nano vergleichen“ (bzw. callrec benchmark --engines) misst beide Erkennungen auf Ausschnitten eigener Aufnahmen – Geschwindigkeit, Speicherbedarf, gleiche Wörter und die Abweichungen nebeneinander (nur auf dem Bildschirm, nirgends gespeichert) – und fasst das Ergebnis in einem Satz zusammen. „Mit Nano neu transkribieren (als neue Version)“ macht den Vergleich an einem ganzen Gespräch im Versionswechsler."
+    "Terminliste immer vom heutigen Tag: Lief CallRecorder über Tage im Infobereich, zeigte die neue Oberfläche weiter die Termine des Tages, an dem sie zuletzt geladen wurde – und „Aufnahme starten“ konnte eine Aufnahme nach einem Termin von Montag benennen und dessen Teilnehmende übernehmen (falsche Namen in Transkript und Zusammenfassung). Jetzt wird die Liste immer für den aktuellen Tag gebildet, Termine eines anderen Tages werden nie als heutige angeboten, und eine neue Aufnahme bekommt nur einen Termin von heute.",
+    "Aktualisierung im Hintergrund, unabhängig von Call-Erkennung, Teams und Fenster: alle 5 Minuten, sofort beim Tageswechsel (auch nach einem Ruhezustand über Mitternacht), nach dem Aufwachen, beim Zeigen des Fensters, vor dem Startdialog und wenn ein Call vermutet wird. Die Aktualisierung wird überwacht und bei Bedarf neu gestartet.",
+    "Fehlschläge sind sichtbar: Übersicht und Startdialog sagen, warum der Kalender nicht aktuell ist („Stand: Mo 14:02 – Kalender nicht erreichbar“, „Anmeldung bei Microsoft abgelaufen“, „Microsoft bremst die Abfragen“). Ist der Stand veraltet, startet die Aufnahme „Ohne Termin“ – der Termin lässt sich später mit „Termin zuordnen“ setzen. „Termine aktualisieren“ meldet ausdrücklich Erfolg oder Fehlschlag.",
+    "Abgelaufene Microsoft-Anmeldung wird erkannt (statt still „nicht angemeldet“): Knopf „Erneut bei Microsoft anmelden“ in Übersicht und Einrichtung, Hinweis höchstens einmal am Tag. Netzwerkfehler (z. B. VPN nach dem Aufwachen) werden mit wachsendem Abstand erneut versucht, Bremsungen von Microsoft abgewartet.",
+    "Kalender-Diagnose zum Weitergeben: Einrichtung › Kalender-Diagnose oder callrec event --debug – Anmeldestatus, Ablauf des Zugriffstokens (ohne Geheimnisse), letzter erfolgreicher und letzter fehlgeschlagener Abruf mit Grund, verwendeter Tag und Zahl der Termine."
   ],
   "python": ">=3.12,<3.14"
 }

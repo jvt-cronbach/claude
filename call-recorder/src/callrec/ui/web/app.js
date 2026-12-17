@@ -197,17 +197,36 @@ function renderNotices() {
    7. HOME  (what's next · what waits · what is running)
    ===================================================================== */
 const STEP_NAMES = { finalize: "Audio sichern", transcribe: "Transkript", diarize: "Sprecher trennen", identify: "Sprecher erkennen", render: "Transkript erstellen", summarize: "Zusammenfassung" };
-function heroIdle() {
+/* 0.5.1: the list is only ever shown for the local day it was made for; a stale list (refresh failed) is
+   shown with its "Stand" and never pre-selects an event; every failed refresh says why */
+const todayISO = () => { const d = new Date(); return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`; };
+function curCal() {
   const cal = S.calendar;
+  if (!cal) return null;
+  if (cal.connected && cal.day && cal.day !== todayISO()) { reloadForNewDay(); return null; }
+  return cal;
+}
+function reloadForNewDay() {  // at most once per local day from here (Python pushes the new day itself, too)
+  if (S.calLoading || S.calDayTried === todayISO()) return;
+  S.calDayTried = todayISO(); loadCalendar(false);
+}
+function calProblem(cal) {
+  const pr = cal && cal.connected ? cal.problem : null;
+  if (!pr) return "";
+  return h`<div class="banner banner-warn" role="status" data-testid="cal-problem">${I(pr.kind === "signin" ? "alert" : "calendar", "ico-sm")}<div class="bd"><b>${cal.stand && !String(pr.text).startsWith("Stand") && cal.stale ? `Stand: ${cal.stand} – ` : ""}${pr.text}</b>${pr.hint ? h`<br><span class="caption">${pr.hint}</span>` : ""}${pr.action === "login" ? h`<div class="mt-2">${btn(pr.action_label || "Erneut bei Microsoft anmelden", { cls: "btn-sm btn-primary", act: "setup", attrs: data({ key: "login" }) })}</div>` : ""}</div></div>`;
+}
+function heroIdle() {
+  const cal = curCal();
   const events = (cal && cal.events) || [];
-  const pick = S.calPick !== null && S.calPick !== undefined ? S.calPick : (events.find(e => e.current) || events.find(e => !e.past) || null);
-  const picked = typeof pick === "object" ? pick : events.find(e => e.index === pick);
+  const auto = cal && !cal.stale ? (events.find(e => e.current) || events.find(e => !e.past) || null) : null;
+  const picked = S.calPick ? (events.find(e => e.key === S.calPick) || null) : auto;
   if (!cal || !cal.connected || !picked) {
     return h`<section class="card hero" aria-labelledby="h-now">
       <div class="hero-top"><div class="grow"><div class="eyebrow">Aufnehmen</div>
         <h2 id="h-now">Bereit für den nächsten Call</h2>
-        <p class="muted max-60 mt-2">${cal && cal.connected ? (cal.message || "Kein laufender oder kommender Termin heute.") : "Ohne Outlook-Kalender werden Titel und Teilnehmende beim Start eingetippt. Mit Kalender heißt jede Aufnahme wie der Termin, und die Sprechererkennung kennt die Teilnehmenden."}</p></div>
+        <p class="muted max-60 mt-2">${!cal ? "Termine werden geladen …" : cal.connected ? (cal.problem ? (events.length ? "Der Kalender ist nicht aktuell – ein Termin lässt sich trotzdem wählen; sonst ohne Termin starten und den Termin später zuordnen." : "Ohne Termin starten – den Termin später über „Termin zuordnen“ zuweisen.") : (cal.message || "Kein laufender oder kommender Termin heute.")) : "Ohne Outlook-Kalender werden Titel und Teilnehmende beim Start eingetippt. Mit Kalender heißt jede Aufnahme wie der Termin, und die Sprechererkennung kennt die Teilnehmenden."}</p></div>
         ${events.length ? eventMenu(events) : ""}</div>
+      ${calProblem(cal)}
       <div class="hero-actions">${btn("Aufnahme ohne Termin starten …", { cls: "btn-record btn-lg", icon: "rec", act: "start", attrs: data({ choice: "manual" }) })}
         ${cal && !cal.connected ? btn("Mit Outlook verbinden …", { cls: "btn-lg", icon: "calendar", act: "go", attrs: data({ to: "setup" }) }) : ""}</div>
       <p class="hero-note">${I("keyboard")}<span>Jederzeit auch mit ${kbd()} – ${startNote()}</span></p>
@@ -222,9 +241,10 @@ function heroIdle() {
       <h2 id="h-now">${picked.subject}</h2>
       <div class="when">${I("clock", "ico-sm")}<span class="num">${picked.all_day ? "ganztägig" : `${start ? whenText(picked.start) : ""}${end ? `–${hm(end)}` : ""}`}</span>${picked.online ? h`<span aria-hidden="true">·</span>${I("video", "ico-sm")}<span>Online-Besprechung</span>` : ""}${picked.note ? h`<span class="chip">${picked.note}</span>` : ""}</div>
     </div>${eventMenu(events)}</div>
+    ${calProblem(cal)}
     ${picked.people && picked.people.length ? h`<div><div class="caption muted mb-2">Teilnehmende · ${picked.people.length} Personen</div>
       <div class="people">${picked.people.slice(0, 12).map(n => h`<span class="person">${avatar(n)}<span class="ellipsis">${n}</span></span>`)}${picked.people.length > 12 ? h`<span class="chip">+${picked.people.length - 12}</span>` : ""}</div></div>` : ""}
-    <div class="hero-actions">${btn("Aufnahme starten …", { cls: "btn-record btn-lg", icon: "rec", act: "start", attrs: data({ choice: picked.index }) })}<span class="muted">oder ${kbd()}</span></div>
+    <div class="hero-actions">${btn("Aufnahme starten …", { cls: "btn-record btn-lg", icon: "rec", act: "start", attrs: data({ choice: picked.key }) })}<span class="muted">oder ${kbd()}</span></div>
     <p class="hero-note">${I("shield")}<span>${startNote()} Endet der Call, beendet CallRecorder die Aufnahme nach einem sichtbaren Countdown.</span></p>
   </section>`;
 }
@@ -265,7 +285,7 @@ function eventMenu(events) {
       <div class="evpop-head"><span class="menu-label">Termine heute · ${events.length}</span>
         ${events.length >= EV_FILTER_MIN ? h`<input class="input" id="ev-q" type="search" autocomplete="off" placeholder="Tippen zum Filtern …" aria-label="Termine filtern" aria-controls="ev-list">` : ""}</div>
       <ul class="ev-scroll" id="ev-list" role="listbox" aria-label="Termine heute">
-        ${events.map(e => evOption(e, cur === e.index, raw(`data-act="pick" data-i="${Number(e.index)}"`)))}
+        ${events.map(e => evOption(e, cur === e.key, raw(`data-act="pick" data-k="${esc(e.key)}"`)))}
         <li class="evo-empty" role="presentation" hidden>Kein Termin passt.</li>
       </ul>
       <div class="sep"></div><button role="menuitem" class="evpop-manual" data-act="start" data-choice="manual">${I("pencil")}<span>Ohne Termin – Titel selbst eingeben</span></button></div>` : ""}</div>`;
@@ -354,7 +374,7 @@ function workCard() {
     <div class="card-foot">${cur ? btn(cur.cancel_requested ? "Abbruch angefordert" : "Abbrechen", { cls: "btn-sm", act: "cancel-job", attrs: raw(`data-job="${cur.id}" ${cur.cancel_requested ? "disabled" : ""}`) }) : ""}${(q.pending || []).length ? btn("Wartende entfernen …", { cls: "btn-sm btn-subtle", act: "cancel-pending" }) : ""}<span class="spacer"></span><span class="caption faint">Läuft lokal auf diesem Rechner</span></div></section>`;
 }
 function todayCard() {
-  const cal = S.calendar;
+  const cal = curCal();
   if (!cal) return h`<section class="card" aria-labelledby="h-today"><div class="card-head"><h2 id="h-today">Heute</h2></div><div class="card-body muted">Termine werden geladen …</div></section>`;
   if (!cal.connected) return h`<section class="card" aria-labelledby="h-today"><div class="card-head"><h2 id="h-today">Heute</h2></div>
     <div class="empty compact"><div class="art">${I("calendar")}</div><h3>Termine erscheinen hier</h3><p>Mit der Microsoft-Anmeldung kennt CallRecorder die Termine. Gelesen wird nur der eigene Kalender.</p>${btn("Einrichtung öffnen", { cls: "btn-primary", act: "go", attrs: data({ to: "setup" }) })}</div></section>`;
@@ -368,7 +388,8 @@ function todayCard() {
     rows.push(h`<li class="ag ${e.past ? "past" : e.current ? "now" : ""}"><span class="tm">${s ? hm(s) : ""}</span><span class="ln" aria-hidden="true"></span><div class="rec-title"><div class="gt">${e.subject}</div><div class="gd">${I(e.online ? "video" : "calendar", "ico-sm")} ${e.online ? "Online" : "Termin"} · ${e.people.length} Personen${e.note ? ` · ${e.note}` : ""}</div></div></li>`);
   }
   return h`<section class="card" aria-labelledby="h-today"><div class="card-head"><h2 id="h-today">Heute</h2><span class="grow"></span><span class="caption muted">${WD[now.getDay()]} ${now.getDate()}. ${MONTHS[now.getMonth()]}</span>${btn("", { cls: "btn-subtle btn-sm", icon: "refresh", act: "refresh-cal", attrs: raw('aria-label="Termine aktualisieren"'), title: "Termine aktualisieren" })}</div>
-    ${rows.length ? h`<ol class="agenda">${rows}</ol>` : h`<div class="card-body muted">${cal.message || "Heute stehen keine Termine im Kalender."}</div>`}</section>`;
+    ${cal.problem ? h`<div class="card-body">${calProblem(cal)}</div>` : ""}
+    ${rows.length ? h`<ol class="agenda">${rows}</ol>` : cal.problem ? "" : h`<div class="card-body muted">${cal.message || "Heute stehen keine Termine im Kalender."}</div>`}</section>`;
 }
 function recentCard() {
   const rows = (S.home && S.home.recent) || [];
@@ -568,7 +589,11 @@ function diagCard() {
       ${btn(S.perfBusy ? "Misst …" : "Last messen (20 s)", { cls: "btn-sm", act: "perf", attrs: raw(S.perfBusy ? "disabled" : "") })}</div>
     <div class="card-body"><p class="help">Was CallRecorder gerade an Audiogeräten hält und abfragt, welche Arbeitsprozesse laufen – und auf Wunsch eine nur lesende Liste aller Audiogeräte mit ihren Sitzungen (eigene Prozesse markiert).</p>
     ${d ? h`<pre class="diag-out" tabindex="0" aria-label="Diagnose">${(d.lines || []).join("\n")}${d.listing ? "\n\n" + d.listing.join("\n") : ""}</pre>` : ""}
-    ${S.perf ? h`<p class="strong" data-testid="perf-verdict">${S.perf.verdict || ""}</p><pre class="diag-out" tabindex="0" aria-label="Lastmessung">${S.perf.text || ""}</pre>` : ""}</div></section>`;
+    ${S.perf ? h`<p class="strong" data-testid="perf-verdict">${S.perf.verdict || ""}</p><pre class="diag-out" tabindex="0" aria-label="Lastmessung">${S.perf.text || ""}</pre>` : ""}</div></section>
+  <section class="card mt-4 diag" aria-labelledby="cdiag-t"><div class="card-head"><h2 id="cdiag-t" class="grow">Kalender-Diagnose</h2>
+      ${btn(S.calDiag ? "Aktualisieren" : "Anzeigen", { cls: "btn-sm", icon: "refresh", act: "cal-diag" })}</div>
+    <div class="card-body"><p class="help">Anmeldestatus bei Microsoft, Ablauf des Zugriffstokens, letzter erfolgreicher und letzter fehlgeschlagener Abruf mit Grund, der verwendete Tag und die Zahl der Termine – zum Weitergeben, wenn die Termine nicht stimmen. Enthält keine Kennwörter oder Tokens.</p>
+    ${S.calDiag ? h`<pre class="diag-out" tabindex="0" aria-label="Kalender-Diagnose" data-testid="cal-diag">${(S.calDiag.lines || []).join("\n")}</pre>` : ""}</div></section>`;
 }
 
 /* =====================================================================
@@ -774,6 +799,7 @@ DLG.start = d => {
     <div class="field"><label class="label" for="st-people">Teilnehmende</label><textarea class="textarea" id="st-people" rows="4" spellcheck="false" placeholder="Eine Person pro Zeile, optional: Name &lt;E-Mail&gt;">${x.participants_text}</textarea>
       <div class="row-flex"><span class="help grow">Nur diese Personen werden später automatisch als Sprecher erkannt.</span>${btn(".ics-Einladung importieren …", { cls: "btn-subtle btn-sm", icon: "calendar", act: "import-ics" })}</div></div>
     ${x.devices ? h`<p class="help" id="st-devices">${I("mic", "ico-sm")} ${x.devices}</p>` : ""}
+    ${x.calendar_warning ? h`<div class="banner banner-warn" role="status" id="st-calendar-warning">${I("calendar", "ico-sm")}<div class="bd">${x.calendar_warning}</div></div>` : ""}
     ${x.device_warning ? h`<div class="banner banner-warn" role="alert" id="st-device-warning">${I("alert")}<div class="bd">${x.device_warning}</div></div>` : ""}
     ${x.error ? h`<div class="banner banner-err error-line" role="alert">${I("alert")}<div class="bd">${x.error}</div></div>` : ""}`,
   h`<span class="caption muted left">${x.record_note}</span>${btn(x.cancel_label, { act: "dlg-cancel" })}<button class="btn btn-record" data-act="st-go" id="st-go" ${ask ? "" : raw("disabled")}>${I("rec", "ico-sm")}${x.start_label}</button>`);
@@ -968,10 +994,11 @@ async function go(route, opts = {}) {
 }
 async function load(route) {
   if (route === "home") {
-    const [home, cal] = await Promise.all([call("get_home"), S.calendar ? null : call("get_calendar", false), loadRetention()]);
+    const calP = loadCalendar(false);  // always for the current day (Python answers from a fresh snapshot at once)
+    const [home] = await Promise.all([call("get_home"), loadRetention()]);
     if (home && !home.error) S.home = home;
-    if (cal && !cal.error) S.calendar = cal;
     if (S.route === "home") { renderMain(); renderRail(); }
+    await calP;
   } else if (route === "library") {
     await Promise.all([loadList(), loadRetention()]);
     if (!S.selected && S.list && S.list.items.length && !MQ_SINGLE.matches) await select(S.list.items[0].id, false);
@@ -985,6 +1012,19 @@ async function load(route) {
     if (!S.list) await loadList();
     if (S.route === "prompts") renderMain();
   }
+}
+async function loadCalendar(force) {
+  S.calLoading = true;
+  try {
+    const r = await call("get_calendar", !!force);
+    if (r && !r.error) setCalendar(r);
+    return r;
+  } finally { S.calLoading = false; }
+}
+function setCalendar(c) {
+  S.calendar = c;
+  if (S.calPick && !(c.events || []).some(e => e.key === S.calPick)) S.calPick = null;  // the picked event is gone
+  if (S.route === "home" && !document.hidden && S.menu !== "events" && !S.dialogs.some(d => d.kind === "start")) renderMain();
 }
 const MQ_SINGLE = matchMedia("(max-width: 999px)");
 async function loadList() {
@@ -1093,7 +1133,8 @@ HANDLERS.dialog_close = d => { if (S.dialogs.some(x => x.id === d.id)) closeDial
 HANDLERS.navigate = p => go(p.route, { page: p.page });
 HANDLERS.recording_changed = () => { S.home = S.home; if (S.route === "home") load("home"); else if (S.route === "library") refreshDetail(); };
 HANDLERS.job_done = HANDLERS.recording_changed;
-HANDLERS.config_changed = async () => { S.calendar = null; if (S.route === "home") load("home"); };
+HANDLERS.config_changed = async () => { S.calendar = null; S.calPick = null; if (S.route === "home") load("home"); };
+HANDLERS.calendar = c => setCalendar(c);  // after every refresh in Python (day change, resume, periodic, failures)
 HANDLERS.checks = c => { S.checks = c; S.checksBusy = ""; S.state.setup = { ready: c.ready, text: c.summary, open: c.open }; renderRail(); if (S.route === "setup") renderMain(); };
 HANDLERS.checks_busy = c => { S.checksBusy = c.text; if (S.route === "setup") renderMain(); };
 HANDLERS.download = c => { S.downloads = c.text; if (S.route === "setup") renderMain(); };
@@ -1109,7 +1150,7 @@ const A = {};
 A.go = el => go(el.dataset.to);
 A.hide = () => call("hide_window");
 A.help = () => go("settings", { page: "about" });
-A.start = el => { S.menu = ""; const c = el.dataset.choice; act("start_recording", c === "manual" ? "manual" : c !== undefined ? Number(c) : null); };
+A.start = el => { S.menu = ""; const c = el.dataset.choice; act("start_recording", c === "manual" ? "manual" : c ? String(c) : null); };
 A.stop = () => act("stop_recording");
 A.stopnow = () => act("autostop", "stop");
 A.keep = () => act("autostop", "keep");
@@ -1120,8 +1161,17 @@ A.menu = el => {
   if (S.menu === "events") { const f = $("#ev-q") || $("#ev-list [aria-selected=true]") || $("#ev-list .evo"); if (f) f.focus(); return; }
   const m = $(".menu [role=menuitem]:not([disabled])"); if (m) m.focus();
 };
-A.pick = el => { S.menu = ""; S.calPick = Number(el.dataset.i); renderMain(); };
-A["refresh-cal"] = async () => { const r = await act("get_calendar", true); if (r && !r.error) { S.calendar = r; renderMain(); } };
+A.pick = el => { S.menu = ""; S.calPick = el.dataset.k || null; renderMain(); };
+A["refresh-cal"] = async () => {  // says explicitly whether it worked
+  S.calLoading = true; snack("Termine werden aktualisiert …");
+  const r = await act("get_calendar", true); S.calLoading = false;
+  if (r && !r.error) { setCalendar(r); if (r.refreshed) snack(r.refreshed.text, !r.refreshed.ok); }
+};
+A["cal-diag"] = async () => {
+  S.calDiag = { lines: ["Wird geladen …"] }; renderMain();
+  const r = await act("calendar_diagnostics");
+  S.calDiag = r && !r.error ? r : { lines: [(r && r.error) || "Diagnose nicht verfügbar."] }; renderMain();
+};
 A.open = el => { S.route = "library"; S.selected = ""; go("library").then(() => select(el.dataset.id)); };
 A.select = (el, e) => {
   S.ctx = null;
@@ -1532,6 +1582,7 @@ async function boot() {
   setInterval(async () => { // fallback when no state events arrive (e.g. after a sleep)
     if (document.hidden) return;
     const st = await call("get_state"); if (st && !st.error) HANDLERS.state(st);
+    if (S.calendar && S.calendar.connected && S.calendar.day !== todayISO()) reloadForNewDay();  // a new day
   }, 5000);
 }
 // hidden or minimised: Python stops pushing (page_visible), CSS animations stop (doc-hidden); shown again: one
@@ -1540,7 +1591,10 @@ function onVisibility() {
   document.documentElement.classList.toggle("doc-hidden", document.hidden);
   if (!booted) return;
   call("page_visible", !document.hidden);
-  if (!document.hidden) { const st = S.pendingState; S.pendingState = null; if (st) HANDLERS.state(st); call("get_state").then(x => { if (x && !x.error) HANDLERS.state(x); }); }
+  if (!document.hidden) {
+    const st = S.pendingState; S.pendingState = null; if (st) HANDLERS.state(st); call("get_state").then(x => { if (x && !x.error) HANDLERS.state(x); });
+    if (S.route === "home") { renderMain(); loadCalendar(false); }  // shown again (maybe days later): today's list
+  }
 }
 document.addEventListener("visibilitychange", onVisibility);
 applyTheme();

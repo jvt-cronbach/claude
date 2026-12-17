@@ -290,16 +290,45 @@ def update_data(res: Any, busy: str, install_info: dict[str, Any]) -> dict[str, 
 # ---------------------------------------------------------------------------
 # home
 # ---------------------------------------------------------------------------
+def event_key(ev: Any) -> str:
+    """Stable id of an event for the page (an index would point to another event after a refresh)."""
+    return f"{ev.id}|{ev.start.isoformat()}"
+
+
 def calendar_events(events: list[Any], source: str, message: str, is_current: Any, now: datetime | None = None) -> dict[str, Any]:
     now = now or datetime.now(UTC)
     items = []
     for i, ev in enumerate(events):
         d = event_choice(ev)
         d["index"] = i
+        d["key"] = event_key(ev)
         d["current"] = bool(is_current(ev)) if callable(is_current) else False
         d["past"] = ev.end < now
         items.append(d)
     return {"events": items, "source": source, "message": message}
+
+
+def calendar_view(view: Any, events: list[Any], is_current: Any, now: datetime | None = None) -> dict[str, Any]:
+    """Today's list for the page (0.5.1): the events, the day they are of, how current they are and,
+    when the last refresh failed, what is wrong in plain German and what helps."""
+    d = calendar_events(events, view.source, view.message, is_current, now)
+    st = view.status
+    problem = None
+    if view.connected and view.ok is False:
+        action = {"signin": "login"}.get(st.kind, "")
+        hint = {"network": "Nach dem Aufwachen oder einem VPN-Wechsel dauert die Verbindung manchmal etwas – "
+                           "CallRecorder versucht es automatisch erneut.",
+                "throttled": "CallRecorder versucht es automatisch später erneut.",
+                "server": "CallRecorder versucht es automatisch erneut.",
+                "signin": "Nach der Anmeldung werden die Termine sofort neu geladen.",
+                "forbidden": "Berechtigung (Calendars.Read) und Richtlinien des Unternehmens prüfen."}.get(st.kind, "")
+        problem = {"kind": st.kind or "error", "text": st.reason, "hint": hint, "action": action,
+                   "action_label": "Erneut bei Microsoft anmelden" if action == "login" else ""}
+    elif view.connected and view.stale and view.fetched_at is not None:
+        problem = {"kind": "stale", "text": view.message, "hint": "", "action": "", "action_label": ""}
+    d.update({"connected": bool(view.connected), "day": view.day.isoformat(), "stale": bool(view.stale),
+              "ok": view.ok, "stand": view.stand, "problem": problem})
+    return d
 
 
 def home(infos: list[RecordingInfo], busy_ids: set[str], recording_id: str, queue_snapshot: Any) -> dict[str, Any]:

@@ -69,6 +69,19 @@ def _core(api: Any) -> Any:
     return _STATE[api]["core"]
 
 
+def calendar_payload(core: Any, view: Any) -> dict[str, Any]:
+    """The page's list for a :class:`callrec.calendar.service.DayView`; remembered for
+    ``Bridge.start_recording`` (by key). Also used for the "calendar" push after each refresh."""
+    from callrec.ui.dto import calendar_view
+
+    cal = core.controller.calendar
+    events = cal.ranked(view)
+    with core.lock:
+        core.event_cache = list(events)
+        core.event_view = view
+    return calendar_view(view, events, getattr(cal, "is_current", None), cal.clock())
+
+
 class Bridge:
     # No instance attributes at all: pywebview hides "_" names only when it builds window.pywebview.api,
     # but resolves the name a page sends with getattr() for every part (webview/util.py
@@ -180,32 +193,62 @@ class Bridge:
 
     @safe
     def get_calendar(self, force: bool = False) -> dict[str, Any]:
-        """Today's events, best first (may take a moment: Microsoft Graph or the cache)."""
-        from callrec.ui.dto import calendar_events
-
+        """Today's events, best first, for the current local day (0.5.1). ``force`` = the button
+        "Termine aktualisieren": always asks Microsoft now and says whether that worked."""
         cal = _core(self).controller.calendar
-        events, message, source = cal.candidates()
-        with _core(self).lock:
-            _core(self).event_cache = list(events)
-        return {**calendar_events(events, source, message, getattr(cal, "is_current", None)),
-                "connected": cal.source is not None}
+        if force is True:
+            view = cal.refresh("Knopf „Termine aktualisieren“")
+            out = calendar_payload(_core(self), view)
+            n = len(out["events"])
+            out["refreshed"] = {"ok": bool(view.ok),
+                                "text": (f"Termine aktualisiert – {n} Termin(e) heute." if view.ok
+                                         else f"Termine nicht aktualisiert: {view.status.reason}")}
+            return out
+        return calendar_payload(_core(self), cal.today(trigger="Übersicht"))
+
+    @safe
+    def calendar_diagnostics(self) -> dict[str, Any]:
+        from callrec.calendar.service import diagnostics_lines
+
+        core = _core(self)
+        d = core.controller.calendar.diagnostics(getattr(core, "calendar_refresher", None))
+        return {"lines": diagnostics_lines(d)}
 
     # ------------------------------------------------------------------ recording
     @safe
     def start_recording(self, choice: Any = None) -> dict[str, Any]:
-        """``choice``: index into the last calendar list, "manual" (no event) or None (let the
-        calendar choose). The consent question follows as a dialog - there is no other start path."""
-        from callrec.calendar.service import Suggestion
+        """``choice``: the key of an event of the last calendar list (an index is still accepted),
+        "manual" (no event) or None (let the calendar choose, refreshed now). The consent question
+        follows as a dialog - there is no other start path. An event is used only when it is of today
+        (the controller checks again)."""
+        from callrec.calendar.service import NO_EVENT_HINT, Suggestion
+        from callrec.ui.dto import event_key
 
         core = _core(self)
         sugg: Suggestion | None = None
         if choice == "manual":
             sugg = Suggestion(None, [], "Ohne Termin – Titel und Teilnehmende eingeben.", "manual")
-        elif isinstance(choice, int) and not isinstance(choice, bool):
+        elif (isinstance(choice, int) and not isinstance(choice, bool)) or (isinstance(choice, str) and choice):
+            cal = core.controller.calendar
             with core.lock:
-                events = list(core.event_cache)
-            if 0 <= choice < len(events):
-                ev = events[choice]
+                events, view = list(core.event_cache), getattr(core, "event_view", None)
+            today = cal.local_date() if hasattr(cal, "local_date") else None
+            if view is not None and today is not None and view.day != today:
+                events, view = [], None  # the list on the page is of another day
+            if isinstance(choice, int):
+                ev = events[choice] if 0 <= choice < len(events) else None
+            else:
+                ev = next((e for e in events if event_key(e) == choice), None)
+                if ev is None and hasattr(cal, "view"):  # the list changed since the page drew it
+                    view = cal.view()
+                    ev = next((e for e in cal.ranked(view) if event_key(e) == choice), None)
+            if ev is None:
+                sugg = Suggestion(None, [], "Der gewählte Termin ist nicht in den Terminen von heute. " + NO_EVENT_HINT,
+                                  "manual", stale=True)
+            elif view is not None and (view.stale or not view.ok):
+                sugg = Suggestion(ev, ev.participants(), view.message + " Bitte Titel und Teilnehmende prüfen.",
+                                  "cache", stale=bool(view.stale))
+            else:
                 sugg = Suggestion(ev, ev.participants(), source="graph")
 
         def go() -> None:

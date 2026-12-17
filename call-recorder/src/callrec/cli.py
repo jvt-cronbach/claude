@@ -639,7 +639,13 @@ def cmd_login(args: argparse.Namespace) -> int:
         return 0
     if args.action == "login":
         auth.login_interactive()
-    token = auth.token_silent()
+    from callrec.calendar.graph import GraphError
+
+    try:
+        token = auth.token_silent()
+    except GraphError as exc:  # 0.5.1: expired/revoked sign-in or no connection - said, not a traceback
+        print(f"{exc}\nBitte: callrec login" if getattr(exc, "kind", "") == "signin" else str(exc))
+        return 1
     if not token:
         print("Nicht angemeldet. Bitte: callrec login")
         return 1
@@ -653,6 +659,8 @@ def cmd_event(args: argparse.Namespace) -> int:
 
     cfg = load_config()
     svc = build_calendar_service(cfg)
+    if getattr(args, "debug", False):
+        return _event_debug(svc)
     s = svc.suggest_from_ics(Path(args.ics)) if args.ics else svc.suggest()
     if s.message:
         print(s.message)
@@ -666,6 +674,29 @@ def cmd_event(args: argparse.Namespace) -> int:
     print("Personen: " + ", ".join(p.display for p in s.participants))
     print(f"Ordner:   {recording_basename(ev.start.astimezone(), ev.subject)}")
     return 0
+
+
+def _event_debug(svc: Any) -> int:
+    """``callrec event --debug``: what the calendar side knows (no tokens) - before and after one refresh now.
+    To send back when the event list is wrong."""
+    from callrec.calendar.service import diagnostics_lines
+
+    print("Kalender-Diagnose – Stand vor dem Abruf (Zwischenspeicher der App):")
+    for line in diagnostics_lines(svc.diagnostics()):
+        print("  " + line)
+    view = svc.refresh("callrec event --debug")
+    print("\nAbruf jetzt: " + ("erfolgreich" if view.ok else f"FEHLGESCHLAGEN – {view.status.reason}"))
+    for line in diagnostics_lines(svc.diagnostics()):
+        print("  " + line)
+    events = svc.ranked(view)
+    print(f"\nTermine für {view.day:%d.%m.%Y} ({len(events)}):")
+    for ev in events:
+        print(f"  {ev.start.astimezone():%H:%M}–{ev.end.astimezone():%H:%M}  {ev.subject}"
+              + ("  [online]" if ev.is_online else "") + (f"  ({len(ev.participants())} Personen)"))
+    s = svc.suggest()
+    print("\nFür eine neue Aufnahme jetzt: " + (f"„{s.event.subject}“" if s.event else "ohne Termin")
+          + (f" – {s.message}" if s.message else ""))
+    return 0 if view.ok else 1
 
 
 def cmd_devices(args: argparse.Namespace) -> int:
@@ -1406,6 +1437,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     ev = sub.add_parser("event", help="Zeigt, welcher Termin jetzt gewählt würde")
     ev.add_argument("--ics")
+    ev.add_argument("--debug", action="store_true",
+                    help="Kalender-Diagnose: Anmeldestatus, Token-Ablauf (ohne Geheimnisse), letzter Abruf und "
+                         "Fehler, verwendeter Tag, Zahl der Termine")
     ev.set_defaults(func=cmd_event)
 
     sub.add_parser("devices", help="Audiogeräte anzeigen (initialisiert PortAudio = volle Geräteprüfung)").set_defaults(

@@ -297,6 +297,8 @@ def start_dialog_data(texts: Any, me: Person, sugg: Suggestion, error: str = "",
         "event": {"subject": ev.subject, "start": iso(ev.start), "end": iso(ev.end)} if ev else None,
         "error": error,
         "devices": sugg.devices, "device_warning": sugg.device_warning,
+        # 0.5.1: the calendar could not be refreshed / the picked event is not of today
+        "calendar_warning": sugg.message if sugg.stale or sugg.source == "cache" else "",
     }
 
 
@@ -306,6 +308,8 @@ def suggestion_text(s: Suggestion) -> str:
         src = {"graph": "Outlook-Kalender", "cache": "Kalender (zwischengespeichert)", "ics": ".ics-Datei"}.get(
             s.source, s.source)
         return f"Termin aus {src}: {ev.subject} ({ev.start.astimezone():%H:%M}–{ev.end.astimezone():%H:%M})"
+    if s.stale:  # the reason is shown as a warning (calendar_warning)
+        return "Ohne Termin – Titel und Teilnehmende eingeben."
     return s.message or "Kein Termin gefunden – Titel und Teilnehmende eingeben."
 
 

@@ -124,16 +124,18 @@ def build_pipeline(cfg: Config, profiles: ProfileStore | None = None) -> Pipelin
 
 def build_calendar_service(cfg: Config) -> CalendarService:
     source = None
+    auth = None
     if cfg.calendar.client_id.strip():
         from callrec.calendar.graph import GraphAuth, GraphClient
 
         auth = GraphAuth(cfg.calendar.client_id.strip(), cfg.calendar.tenant_id.strip(), paths.token_cache_file())
-        source = GraphClient(auth.token_silent, timeout=cfg.calendar.request_timeout_s)
+        source = GraphClient(auth.token_silent, timeout=cfg.calendar.request_timeout_s, auth=auth)
     return CalendarService(
         source,
         paths.data_dir() / "calendar_cache.json",
         timedelta(minutes=cfg.calendar.tolerance_before_min),
         timedelta(minutes=cfg.calendar.tolerance_after_min),
+        auth=auth,
     )
 
 

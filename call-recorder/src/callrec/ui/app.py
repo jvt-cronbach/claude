@@ -345,6 +345,8 @@ def _run_tk(cfg: Config, log_file: Any, start_minimized: bool, fallback_notice: 
 
     def quit_app() -> None:
         autostop.shutdown()  # no new automatic stop while exiting
+        if actions.calendar_refresher is not None:
+            actions.calendar_refresher.stop()
         if actions.detection is not None:
             actions.detection.stop()
         if controller.is_recording:
@@ -421,9 +423,22 @@ def _run_tk(cfg: Config, log_file: Any, start_minimized: bool, fallback_notice: 
 
     actions.schedule_retention()  # automatic deletion of old recordings: at the start, then daily
     actions.schedule_profile_repair()  # once after the update to 0.4.1: rebuild/link the voice profiles
+    from callrec.calendar.refresher import CalendarRefresher
     from callrec.housekeeping import TICK_S, Housekeeping
 
-    detection = build_detection(cfg, controller, ui.post)
+    sleep_clock = None
+    if sys.platform == "win32":
+        from callrec.detection import SleepClock
+
+        sleep_clock = SleepClock()
+    # 0.5.1: today's calendar is kept current independent of the detection mode, Teams and the window
+    refresher = CalendarRefresher(
+        controller.calendar, sleep_clock=sleep_clock,
+        on_reauth=lambda text: ui.notify("Microsoft-Anmeldung nicht möglich",
+                                         f"{text} Bis dahin werden die Termine nicht aktualisiert."))
+    actions.calendar_refresher = refresher
+    refresher.start()
+    detection = build_detection(cfg, controller, ui.post, on_call_suspected=lambda: refresher.kick("Call vermutet"))
     actions.detection = detection
     if sys.platform == "win32":
         detection.apply_config()  # mode "off" (or enabled = false): no thread at all
@@ -438,6 +453,7 @@ def _run_tk(cfg: Config, log_file: Any, start_minimized: bool, fallback_notice: 
         ui.root.after(2000, health)
 
     def hygiene() -> None:
+        refresher.ensure_running()  # supervised: a refresher that died is restarted (and logged)
         housekeeping.tick()
         ui.root.after(int(TICK_S * 1000), hygiene)
 

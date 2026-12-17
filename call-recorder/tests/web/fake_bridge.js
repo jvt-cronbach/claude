@@ -52,9 +52,10 @@
     open_external: (u) => R(true),
     get_state: () => R(state),
     get_home: () => R(FIX.home),
-    get_calendar: () => R(window.__NOCAL ? FIX.calendar_none : FIX.calendar),
+    get_calendar: (force) => R(window.__NOCAL ? FIX.calendar_none : force && window.__CALFORCE ? FIX[window.__CALFORCE] : window.__CAL ? FIX[window.__CAL] : FIX.calendar),
+    calendar_diagnostics: () => R(FIX.calendar_diag),
     start_recording: (choice) => {
-      const d = MODE === "ask" ? (choice === 0 ? FIX.start_ask : FIX.start_ask) : FIX.start_confirm;
+      const d = window.__STARTFIX ? FIX[window.__STARTFIX] : MODE === "ask" ? FIX.start_ask : FIX.start_confirm;
       pending.start = dialog("start", window.__CLOUD ? FIX.start_ask_cloud : d);
       return R({ ok: true });
     },

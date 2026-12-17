@@ -379,9 +379,24 @@ Ganztägige und mehrtägige Einträge, „frei“/„abwesend“, abgesagte und 
 Blocker ohne Teilnehmende (z. B. „Rückreise“) stehen markiert am Ende und werden nie vorausgewählt; läuft
 gerade keine Besprechung, ist „Ohne Termin“ vorausgewählt. Dieselbe Rangfolge benennt eine neue
 Aufnahme. *Termin zuordnen …* zeigt alle Termine des Aufnahmetags (bei Aufnahmen über Mitternacht auch des
-Folgetags) mit Uhrzeit, Organisation und Anzahl der Teilnehmenden, der am besten überlappende zuerst. Ist
-der Kalender offline, wird der zuletzt abgerufene Stand verwendet; sonst Eingabe von Hand oder `.ics`-Import.
+Folgetags) mit Uhrzeit, Organisation und Anzahl der Teilnehmenden, der am besten überlappende zuerst.
 Im Protokoll steht, wie viele Termine abgefragt wurden und warum ein Termin nachrangig ist.
+
+**Immer der heutige Tag (seit 0.5.1).** Die Terminliste gilt immer für den Tag, an dem sie benutzt wird –
+auch wenn CallRecorder tagelang im Infobereich läuft und der Laptop jede Nacht schläft. Sie wird im
+Hintergrund aktualisiert, unabhängig von der Call-Erkennung (auch bei `off`/`calendar_only`) und davon, ob
+Teams läuft: alle 5 Minuten, sofort beim Tageswechsel (auch nach einem Ruhezustand über Mitternacht), nach
+dem Aufwachen, beim Zeigen des Fensters, vor dem Startdialog, wenn ein Call vermutet wird, und mit
+„Termine aktualisieren“ (der Knopf meldet ausdrücklich Erfolg oder Fehlschlag). Termine eines anderen Tages
+werden nie als heutige angeboten (dafür gibt es *Termin zuordnen …*). Klappt ein Abruf nicht, steht in
+Übersicht und Startdialog, warum – z. B. „Stand: Mo 14:02 – Kalender nicht erreichbar …“ (Netzwerk/VPN),
+„Die Anmeldung bei Microsoft ist abgelaufen“ mit dem Knopf **Erneut bei Microsoft anmelden** (auch in der
+Einrichtung; der Hinweis kommt höchstens einmal am Tag) oder „Microsoft bremst die Abfragen – nächster
+Versuch um …“. Ist der Stand älter als 15 Minuten, ist er *veraltet*: Er wird noch angezeigt, aber eine neue
+Aufnahme bekommt daraus keinen Termin und keine Teilnehmenden mehr – der Startdialog sagt das und startet
+„Ohne Termin“; den Termin dann nachträglich mit *Termin zuordnen …* setzen. Eine Aufnahme wird nie nach
+einem Termin benannt, der nicht von heute ist. Diagnose: *Einrichtung → Kalender-Diagnose* oder
+`callrec event --debug` (Abschnitt 15).
 
 ---
 
@@ -1591,7 +1606,7 @@ Umgebung):
 | `profiles list \| delete <Name/E-Mail/ID> \| delete-all` | Stimmprofile verwalten |
 | `purge-voiceprints <Ordner> \| --all` | Stimm-Embeddings in Aufnahmeordnern löschen |
 | `login`, `logout`, `whoami` | Microsoft-Anmeldung |
-| `event [--ics F]` | zeigt den Termin, der jetzt gewählt würde |
+| `event [--ics F] [--debug]` | zeigt den Termin, der jetzt gewählt würde; `--debug`: Kalender-Diagnose – Anmeldestatus, Ablauf des Zugriffstokens (ohne Geheimnisse), letzter erfolgreicher und letzter fehlgeschlagener Abruf mit Grund, verwendeter Tag/Zeitraum, Zahl der Termine, dann ein Abruf jetzt |
 | `devices` | Audiogeräte und aktuelle Auswahl (initialisiert PortAudio = vollständiger Gerätetest) |
 | `perf [--seconds S] [--json]` | CPU-Last während eines Calls messen: CallRecorder-Prozesse (App, WebView2, Arbeitsprozesse mit Threads), größte andere Prozesse, Verarbeitung läuft/pausiert, Strom, Ergebnis in einem Satz (Abschnitt 9, „Last während eines Calls“) |
 | `audio-status [--live] [--json] [--forget-endpoints]` | Was die laufende App an Audiogeräten hält und abfragt (Modus, abgefragtes Gerät, Anzahl Abfragen, letzte Ergebnisse/Fehler, letztes Aufwachen, Arbeitsprozesse); `--live` listet zusätzlich alle Audiogeräte und Sitzungen (nur lesend); `--forget-endpoints` vergisst gemerkte Teams-Geräte (Abschnitt 7e) |
@@ -1695,7 +1710,7 @@ zwischen Frage und Bestätigung); andere Einträge dazu werden ignoriert und gem
 | `%LOCALAPPDATA%\CallRecorder\msal_token_cache.bin` | Microsoft-Anmeldung (DPAPI-verschlüsselt) |
 | `%LOCALAPPDATA%\CallRecorder\voiceprints.bin` | **Stimmprofile** (DPAPI-verschlüsselt) |
 | `%LOCALAPPDATA%\CallRecorder\models\` | Whisper- und Sprechertrennungsmodelle |
-| `%LOCALAPPDATA%\CallRecorder\calendar_cache.json`, `me.json` | zuletzt abgerufene Termine, Ihr Name |
+| `%LOCALAPPDATA%\CallRecorder\calendar_cache.json`, `me.json` | zuletzt abgerufene Termine (mit Abrufzeit, Tag und letztem Fehler), Ihr Name |
 | `%LOCALAPPDATA%\CallRecorder\retention.log`, `retention_state.json` | Löschprotokoll (ohne Inhalt) und Stand des automatischen Löschens |
 | `%LOCALAPPDATA%\CallRecorder\pending_notices.json` | Hinweise nach einem Update, bis eine Oberfläche sie gezeigt hat |
 | `%USERPROFILE%\Anrufaufnahmen\` | Aufnahmen (siehe Abschnitt 11); nach 7 Tagen werden Audio und Transkript automatisch gelöscht, die Zusammenfassung bleibt (Abschnitt 11a) |
@@ -1825,6 +1840,13 @@ Modellname exakt dem dort angezeigten entsprechen.
 (OneDrive-Symbol prüfen). *graph*: `403` → bei `Sites.Selected` fehlt die Freigabe der
 Website für die App (Abschnitt 5, Schritt 3) oder Ihr Konto hat dort kein Schreibrecht;
 `404` → `graph_drive_id` oder Ordnerpfad prüfen.
+
+**Terminliste zeigt einen anderen Tag / falsche Termine.** Seit 0.5.1 nicht mehr möglich ohne sichtbaren
+Hinweis: Übersicht und Startdialog zeigen „Stand: … – <Grund>“. Bei „Anmeldung abgelaufen“ *Erneut bei
+Microsoft anmelden* klicken (z. B. nach Kennwortwechsel oder wenn eine Unternehmensrichtlinie die
+Anmeldung verkürzt); bei „nicht erreichbar“ Netzwerk/VPN prüfen – CallRecorder versucht es selbst erneut.
+Bleibt es falsch: `callrec event --debug` ausführen (oder *Einrichtung → Kalender-Diagnose → Anzeigen*)
+und die Ausgabe weitergeben – sie enthält keine Kennwörter oder Tokens, aber Kontoname und Terminbetreffe.
 
 **Anmeldung schlägt fehl.**
 - `AADSTS50011` (Redirect-URI) → in der App-Registrierung `http://localhost` unter

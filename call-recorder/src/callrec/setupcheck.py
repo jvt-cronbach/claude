@@ -204,8 +204,19 @@ def check_microsoft(cfg: Config, signed_in_as: Callable[[], str | None],
         try:
             detail += "\n" + preview()
         except Exception as exc:
+            if getattr(exc, "kind", "") == "signin":  # 0.5.1: an account is known, but its sign-in is broken
+                return CheckItem("microsoft", title, ERROR,
+                                 f"Die Anmeldung als {who} ist abgelaufen oder wurde von Microsoft zurückgezogen "
+                                 "(z. B. Kennwortwechsel oder eine Richtlinie des Unternehmens). Bis zur neuen "
+                                 "Anmeldung werden die Termine nicht aktualisiert, und Aufnahmen bekommen keinen "
+                                 "Termin. Nächster Schritt: „Erneut bei Microsoft anmelden …“.",
+                                 required=False, actions=[("Erneut bei Microsoft anmelden …", A_LOGIN),
+                                                          ("Termine prüfen", A_RECHECK)])
             state = WARN
-            detail += f"\nKalender nicht abrufbar: {exc} (Berechtigung Calendars.Read erteilt? Netz?)"
+            kind = getattr(exc, "kind", "")
+            why = {"network": "keine Verbindung zu Microsoft – Netzwerk oder VPN prüfen",
+                   "throttled": "Microsoft bremst die Abfragen gerade – später erneut prüfen"}.get(kind, "")
+            detail += f"\nKalender nicht abrufbar: {why or exc}" + ("" if why else " (Berechtigung Calendars.Read erteilt? Netz?)")
     return CheckItem("microsoft", title, state, detail, required=False,
                      actions=[("Neu anmelden …", A_LOGIN), ("Termine prüfen", A_RECHECK)])
 

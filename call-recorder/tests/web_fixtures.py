@@ -73,6 +73,56 @@ Der Rohbau von Haus B liegt zwei Wochen hinter Plan, weil der Stahl erst am 2. D
 """
 
 
+def calendar_days(folder: Path) -> dict[str, Any]:
+    """0.5.1: real CalendarService views (the PC's zone = the browser's) - today's list, a list of
+    "Monday" (another day), a broken sign-in with today's list 20 min old, and an outage without a list."""
+    from datetime import UTC
+
+    from callrec.calendar.graph import GraphNetworkError, NotSignedIn
+    from callrec.calendar.service import CalendarService
+    from callrec.ui import dto
+
+    real_now = datetime.now(UTC).replace(microsecond=0)
+    clock = {"now": real_now - timedelta(days=3)}
+
+    class Graph:
+        fail: Exception | None = None
+
+        def calendar_view(self, a: datetime, b: datetime) -> list[Any]:
+            if self.fail is not None:
+                raise self.fail
+            return [make_event(f"Termin vom {a.astimezone():%d.%m.}", start=clock["now"] + timedelta(minutes=30),
+                               minutes=30, is_online=True, id=f"e{a.timestamp():.0f}",
+                               attendees=[Person("Gast", "gast@kunde.example")])]
+
+        def get_me(self) -> Person:  # pragma: no cover
+            raise NotImplementedError
+
+    g = Graph()
+    folder.mkdir(parents=True, exist_ok=True)
+    svc = CalendarService(g, folder / "cal.json", timedelta(minutes=10), timedelta(minutes=10), clock=lambda: clock["now"])
+
+    def payload(view: Any) -> dict[str, Any]:
+        return dto.calendar_view(view, svc.ranked(view), svc.is_current, clock["now"])
+
+    out: dict[str, Any] = {"calendar_old_day": payload(svc.refresh())}
+    g.fail = GraphNetworkError("offline")
+    clock["now"] = real_now
+    out["calendar_outage"] = payload(svc.refresh())
+    g.fail = None
+    clock["now"] = real_now - timedelta(minutes=20)
+    out["calendar_today"] = payload(svc.refresh())
+    clock["now"] = real_now
+    g.fail = NotSignedIn("abgelaufen", reauth=True)
+    out["calendar_signin"] = payload(svc.refresh())
+    out["calendar_refreshed_fail"] = {**out["calendar_signin"], "refreshed": {
+        "ok": False, "text": "Termine nicht aktualisiert: Die Anmeldung bei Microsoft ist abgelaufen – bitte erneut anmelden."}}
+    g.fail = None
+    out["calendar_refreshed_ok"] = {**payload(svc.refresh()), "refreshed": {"ok": True, "text": "Termine aktualisiert – 1 Termin(e) heute."}}
+    out["calendar_diag"] = {"lines": ["Anmeldung: ich@firma.example – ERNEUTE ANMELDUNG NÖTIG", "Letzter Fehlschlag: …"]}
+    return out
+
+
 def build(root: Path) -> dict[str, Any]:
     """Recordings in ``root`` + the matching DTOs (dict name -> JSON-able)."""
     from callrec.library import RecordingIndex
@@ -161,7 +211,11 @@ def build(root: Path) -> dict[str, Any]:
                          "events": [dto.event_choice(e) for e in many_events(now, people)]}
     out["calendar_none"] = {"events": [], "source": "manual", "connected": False,
                             "message": "Kein Microsoft-Kalender verbunden (optional) – Titel und Teilnehmende beim Start eingeben."}
+    out.update(calendar_days(root.parent / "calcache"))
     me = Person("Martina Ehlers", "m.ehlers@nordhafen.example", "self")
+    out["start_stale"] = start_dialog_data(start_texts("ask", "ollama"), me, Suggestion(
+        None, [], "Stand: Mo 14.12. 14:02 – Kalender nicht erreichbar – keine Verbindung zu Microsoft. Ohne Termin "
+        "starten – den Termin später über „Termin zuordnen“ zuweisen.", "manual", stale=True))
     sugg = Suggestion(ev_now, ev_now.participants(), source="graph")
     out["start_ask"] = start_dialog_data(start_texts("ask", "ollama"), me, sugg)
     out["start_ask_cloud"] = start_dialog_data(start_texts("ask", "anthropic"), me, sugg)
