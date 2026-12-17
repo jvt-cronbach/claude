@@ -232,7 +232,7 @@ def speaker_review(rec: Recording, profiles: Any, speaker_cfg: Any, in_chain: bo
             # an automatic match is only learned when confirmed here; an uncertain one shown "bitte bestätigen" is
             # pre-ticked: taking it over confirms the person, and then the voice may be learned (undoable)
             "keep": (ov.source != "auto" or ov.needs_confirmation) and not ov.minor,
-            "can_play": audio is not None and bool(ov.samples),
+            "can_play": audio is not None and bool(ov.samples), "play_reason": play_reason(audio, ov),
             "minor": ov.minor, "speech": f"{ov.speech_s:.1f}".replace(".", ","),
             "sample_info": _sample_info(ov), "sample_count": len(ov.samples),
             "choices": choices, "_samples": ov.samples, "_track": "remote",
@@ -245,6 +245,7 @@ def speaker_review(rec: Recording, profiles: Any, speaker_cfg: Any, in_chain: bo
         "id": rec.folder.name, "title": rec.title(), "in_chain": in_chain,
         "me": {"id": me.id, "name": me.name, "talk": fmt_ts(me.talk_time_s, "mm:ss"), "utterances": me.utterances,
                "sample": me.sample_text, "can_play": audio is not None and bool(me.samples),
+               "play_reason": play_reason(audio, me),
                "sample_info": _sample_info(me), "_samples": me.samples, "_track": "mic"},
         "rows": rows, "warnings": warnings, "fragments": sum(1 for r in rows if r["minor"]),
         "suggestions": sum(1 for r in rows if r["preselect"] and not r["minor"]),
@@ -252,6 +253,15 @@ def speaker_review(rec: Recording, profiles: Any, speaker_cfg: Any, in_chain: bo
                   "raw": bound.get("raw_speakers")} if can_allow_more and not in_chain else None,
         "can_handoff": can_handoff and not in_chain, "error": "",
     }
+
+
+def play_reason(audio: Any, ov: Any) -> str:
+    """Why "Anhören" is disabled (empty when it can play)."""
+    if audio is None:
+        return "Keine Hörprobe: die Audiodateien dieser Aufnahme fehlen (noch)."
+    if not ov.samples:
+        return "Keine Hörprobe: zu wenig Sprache dieser Stimme ohne gleichzeitige andere Stimmen."
+    return ""
 
 
 def _sample_info(ov: Any) -> str:

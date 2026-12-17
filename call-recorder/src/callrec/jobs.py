@@ -19,6 +19,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from callrec.pipeline import ALL_STEPS, Pipeline, ProcessResult, _accepts, is_cancellation
+from callrec.proctimes import awake_time
 from callrec.recording import Recording
 
 log = logging.getLogger(__name__)
@@ -336,7 +337,7 @@ class _Estimator:
     def __init__(self, job: Job) -> None:
         self.steps = job.steps
         self.step = ""
-        self.step_started = time.monotonic()
+        self.step_started = awake_time()
         try:
             from callrec.proctimes import load_history, stage_rates
 
@@ -350,11 +351,11 @@ class _Estimator:
         from callrec.proctimes import estimate_remaining
 
         if step != self.step:
-            self.step, self.step_started = step, time.monotonic()
+            self.step, self.step_started = step, awake_time()
         if not self.rates:
             return None
         try:
             return estimate_remaining(self.steps, step, frac, self.audio_s, self.rates,
-                                      time.monotonic() - self.step_started)
+                                      awake_time() - self.step_started)
         except Exception:  # noqa: BLE001
             return None

@@ -168,6 +168,7 @@ class SettingsDialog:
         self.save_fn = save
         self.provider_factory = provider_factory
         self.vars: dict[tuple[str, str], tk.Variable] = {}
+        self.label_maps: dict[tuple[str, str], dict[str, str]] = {}
         self.widgets: dict[tuple[str, str], Any] = {}
         self.saved = False
         self._q: queue.Queue[Callable[[], None]] = queue.Queue()
@@ -212,8 +213,18 @@ class SettingsDialog:
         return f
 
     def field(self, tab: ttk.Frame | ttk.Labelframe, row: int, label: str, section: str, key: str,
-              values: list[str] | None = None, width: int = 50) -> tk.Variable:
+              values: list[str] | None = None, width: int = 50, labels: dict[str, str] | None = None) -> tk.Variable:
+        """``labels``: plain words shown for the stored values (value -> text); the combobox is read-only."""
         value = getattr(getattr(self.cfg, section), key)
+        if labels:
+            self.label_maps[(section, key)] = {text: val for val, text in labels.items()}
+            var_l = tk.StringVar(value=labels.get(str(value), str(value)))
+            ttk.Label(tab, text=label).grid(row=row, column=0, sticky="w", **PAD)
+            w_l = ttk.Combobox(tab, textvariable=var_l, values=list(labels.values()), width=width, state="readonly")
+            w_l.grid(row=row, column=1, sticky="we", **PAD)
+            self.vars[(section, key)] = var_l
+            self.widgets[(section, key)] = w_l
+            return var_l
         ttk.Label(tab, text=label).grid(row=row, column=0, sticky="w", **PAD)
         var: tk.Variable
         w: Any
@@ -238,6 +249,8 @@ class SettingsDialog:
         for (section, key), var in self.vars.items():
             default = getattr(getattr(Config(), section), key)
             raw = var.get()
+            if (section, key) in self.label_maps:
+                raw = self.label_maps[(section, key)].get(str(raw), str(raw))
             if isinstance(default, bool):
                 val: Any = bool(raw)
             elif isinstance(default, list):
@@ -750,11 +763,16 @@ class SettingsDialog:
             ("speakers", "auto_update_on_match", "Profile bei sicherer Erkennung ergänzen:", None),
             ("speakers", "auto_update_threshold", "… ab Ähnlichkeit:", None),
         ]
-        for i, (sec, key, label, values) in enumerate(rows):
+        from callrec.speakers.identify import ASK_POLICY_HELP, POLICY_TEXT
+
+        self.field(t, 0, "Automatische Namen nachfragen:", "speakers", "ask_policy", labels=dict(POLICY_TEXT))
+        ttk.Label(t, text=ASK_POLICY_HELP, wraplength=520, foreground="#555").grid(
+            row=1, column=0, columnspan=2, sticky="w", **PAD)
+        for i, (sec, key, label, values) in enumerate(rows, start=2):
             self.field(t, i, label, sec, key, values)
         ttk.Label(t, text="Threads: " + describe(self.cfg.diarization.num_threads) + ". „all_profiles“ ordnet auch "
                   "Personen zu, die nicht eingeladen waren (früheres Verhalten) und lässt sich nicht per Preset setzen.",
-                  wraplength=520, foreground="#555").grid(row=len(rows), column=0, columnspan=2, sticky="w", **PAD)
+                  wraplength=520, foreground="#555").grid(row=len(rows) + 2, column=0, columnspan=2, sticky="w", **PAD)
 
     def _rendering(self) -> None:
         t = self._tab("Darstellung")

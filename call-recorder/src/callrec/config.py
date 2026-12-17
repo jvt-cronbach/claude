@@ -183,8 +183,14 @@ class SpeakerConfig:
     # by the invitation or by elimination without a matching profile counts as 0) is shown for confirmation
     # before the summary is written, and the guided processing waits for it (0 = never ask). Default = the
     # bar for learning without asking (auto_update_threshold): below ~0.75 a match is within the measured range
-    # of a *different* person on the same kind of device, so the name is not verified by the voice
+    # of a *different* person on the same kind of device, so the name is not verified by the voice.
+    # 0.5.2: only used with ask_policy = "uncertain"
     confirm_below: float = 0.75
+    # 0.5.2: when an automatic name is a question (dialog in the guided processing, summary waits):
+    # "contradiction" (default) only on positive contrary evidence (another known person clearly closer, a mature
+    # profile that clearly does not match, ...); "uncertain" = 0.4.1-0.5.1 (confirm_below); "never" = never ask
+    # (contradictions stay "Sprecher n"). Only config.toml / the settings dialog, never a preset.
+    ask_policy: str = "contradiction"
 
 
 @dataclass
@@ -423,6 +429,8 @@ class Config:
             raise ConfigError("speakers.match_scope muss 'participants' oder 'all_profiles' sein")
         if not 0.0 <= sp.match_margin < 0.5 or min(sp.min_match_speech_s, sp.min_learn_speech_s, sp.min_named_speech_s) < 0:
             raise ConfigError("speakers.match_margin muss zwischen 0 und 0,5 liegen, min_*_speech_s >= 0")
+        if sp.ask_policy not in ASK_POLICIES:
+            raise ConfigError("speakers.ask_policy muss 'contradiction', 'uncertain' oder 'never' sein")
         if not 0.0 <= sp.confirm_below <= 1.0:
             raise ConfigError("speakers.confirm_below muss zwischen 0 und 1 liegen")
         if not sp.auto_update_threshold < 1.0:
@@ -523,6 +531,7 @@ class Config:
 _LANG_RE = re.compile(r"[a-z]{2,3}")
 TIMESTAMP_FORMATS = ("hh:mm:ss", "mm:ss", "none")
 MATCH_SCOPES = ("participants", "all_profiles")
+ASK_POLICIES = ("contradiction", "uncertain", "never")
 AFTER_RECORDING_MODES = ("ask", "full")
 DETECTION_MODES = ("audio", "calendar_only", "off")
 SUMMARY_PROVIDERS = ("ollama", "openai", "anthropic")
@@ -587,7 +596,8 @@ PRESET_FORBIDDEN_KEYS = {
         "anthropic_transcripts_leave_this_computer_confirmed",
     ),
     # who may be assigned automatically is a decision about this PC's data, not a tuning value
-    "speakers": ("match_scope",),
+    # ... nor how often the owner is asked about automatic names (0.5.2)
+    "speakers": ("match_scope", "ask_policy", "confirm_below"),
 }
 # Values a preset may not select: a preset must never switch the summary to a cloud provider.
 PRESET_FORBIDDEN_VALUES = {("summary", "provider"): CLOUD_PROVIDERS}
@@ -869,6 +879,59 @@ def migrate_speaker_defaults_file(path: Path) -> bool:
     return changed
 
 
+ASK_POLICY_NOTES = {
+    "contradiction": (
+        "Sprechererkennung (0.5.2): Automatisch vergebene Namen werden nur noch nachgefragt, wenn etwas dagegen "
+        "spricht – etwa eine andere bekannte Stimme deutlich besser passt oder ein ausgereiftes Stimmprofil deutlich "
+        "nicht passt. Im Gespräch zu zweit bekommt die Stimme der Gegenseite den Namen der eingeladenen Person ohne "
+        "Rückfrage. Jeder automatische Name bleibt im Transkript als automatisch markiert und lässt sich mit einem "
+        "Klick korrigieren. Bisheriges Verhalten: Einstellungen › Sprecher › Nachfragen „bei Unsicherheit“."),
+    "uncertain": (
+        "Sprechererkennung (0.5.2): Ihre geänderte Schwelle für Rückfragen (confirm_below) bleibt gültig – "
+        "Einstellung „Nachfragen bei Unsicherheit“. Neu wählbar: „nur bei Widerspruch“ (Standard) und „nie“ "
+        "(Einstellungen › Sprecher)."),
+    "never": (
+        "Sprechererkennung (0.5.2): Rückfragen waren ausgeschaltet (confirm_below = 0) – Einstellung „Nie "
+        "nachfragen“ bleibt. Einstellungen › Sprecher › Nachfragen."),
+}
+MIGRATION_NOTES = MIGRATION_NOTES | frozenset(ASK_POLICY_NOTES.values())
+
+
+def ask_policy_for_legacy(speakers: dict[str, Any]) -> str:
+    """A [speakers] section written before 0.5.2: the old default confirm_below (0.75, written into every
+    config.toml) is not a choice -> the new default; a value you changed is respected (0 = never ask)."""
+    cb = speakers.get("confirm_below", 0.75)
+    try:
+        cb = float(cb)
+    except (TypeError, ValueError):
+        return "contradiction"
+    if abs(cb - 0.75) < 1e-9:
+        return "contradiction"
+    return "never" if cb <= 0 else "uncertain"
+
+
+def migrate_ask_policy_file(path: Path, policy: str) -> bool:
+    """Write ``ask_policy`` into [speakers] once (comments and layout are kept)."""
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    marker = (f'# 0.5.2: wann nachgefragt wird (contradiction = nur bei Widerspruch, uncertain = bei Unsicherheit, '
+              f'never = nie)\nask_policy = "{policy}"\n')
+    at = next((i for i, line in enumerate(lines) if line.strip() == "[speakers]"), -1)
+    if at >= 0:
+        lines.insert(at + 1, marker)
+    else:
+        lines.append("\n[speakers]\n" + marker)
+    new = "".join(lines)
+    if tomllib.loads(new).get("speakers", {}).get("ask_policy") != policy:  # never write a broken file
+        return False
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(new, encoding="utf-8")
+    tmp.replace(path)
+    return True
+
+
 def _remember_notice(cfg: Config, text: str) -> None:
     from callrec import notices
 
@@ -932,6 +995,15 @@ def load_config(path: Path | None = None, preset: str | None = None) -> Config:
                 speakers_migrated = migrate_speaker_defaults_file(path)
             except (OSError, ValueError):
                 log.warning("config.toml: Sprechererkennung nicht auf die Werte von 0.4.1 umgestellt", exc_info=True)
+        policy_note = ""
+        if isinstance(sp, dict) and "ask_policy" not in sp:
+            sp["ask_policy"] = ask_policy_for_legacy(sp)
+            try:
+                if migrate_ask_policy_file(path, sp["ask_policy"]):
+                    policy_note = ASK_POLICY_NOTES[sp["ask_policy"]]
+            except (OSError, ValueError):
+                log.warning("config.toml: speakers.ask_policy nicht ergänzt", exc_info=True)
+            log.info("speakers.ask_policy fehlte -> %s", sp["ask_policy"])
         if isinstance(pr, dict) and pr.get("during_call") == "reduce" and "unload_after_minutes" not in pr:
             # "reduce" was the template default up to 0.4.3 (written into every config.toml), not a choice
             pr["during_call"] = "auto"
@@ -958,6 +1030,8 @@ def load_config(path: Path | None = None, preset: str | None = None) -> Config:
             _remember_notice(cfg, profile_note)
         if speakers_migrated:
             _remember_notice(cfg, SPEAKER_RULES_NOTE)
+        if policy_note:
+            _remember_notice(cfg, policy_note)
     name = preset if preset is not None else cfg.general.preset.strip()
     if name:
         ppath = paths.presets_dir() / f"{name}.toml"
@@ -1144,8 +1218,12 @@ invitee_bonus = 0.05
 auto_update_on_match = true
 # Eine automatische Erkennung verbessert das Profil ab dieser Ähnlichkeit (bei deutlichem Abstand)
 auto_update_threshold = 0.75
-# Automatisch vergebene Namen mit weniger Stimm-Ähnlichkeit (oder nur aus der Einladung / per Ausschluss ohne
-# passendes Stimmprofil) vor der Zusammenfassung bestätigen lassen; die Verarbeitung wartet darauf (0 = nie)
+# Wann ein automatisch vergebener Name nachgefragt wird (Dialog, die Zusammenfassung wartet):
+# "contradiction" = nur bei Widerspruch (Standard: eine andere bekannte Stimme passt deutlich besser, ein
+# ausgereiftes Stimmprofil passt deutlich nicht, ...), "uncertain" = bei Unsicherheit (Verhalten bis 0.5.1,
+# Schwelle confirm_below), "never" = nie (Widersprüche bleiben "Sprecher n"). Nicht per Preset änderbar.
+ask_policy = "contradiction"
+# nur bei ask_policy = "uncertain": Namen mit weniger Stimm-Ähnlichkeit vor der Zusammenfassung bestätigen lassen
 confirm_below = 0.75
 
 [transcript]

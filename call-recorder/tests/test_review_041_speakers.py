@@ -33,8 +33,10 @@ def store(tmp_path: Path) -> ProfileStore:
 
 def run(store: ProfileStore, voices: list[Voice], people: list[Person], expected: list[Person] | None = None,
         **kw):
+    """These tests pin the confirmation gate of 0.4.1-0.5.1, which stays available as the setting "Nachfragen
+    bei Unsicherheit" (ask_policy = "uncertain"); the default of 0.5.2 is tested in test_speakers_052.py."""
     cands, others = build_candidates(people, people if expected is None else expected, store.all_profiles(), [])
-    return identify(voices, cands, others, Params(), recording="now", **kw)
+    return identify(voices, cands, others, Params(policy="uncertain"), recording="now", **kw)
 
 
 # -- single-participant rule ------------------------------------------------------------------------------
@@ -68,7 +70,7 @@ def test_single_rule_weak_profile_match_is_named_but_not_learned_and_to_be_confi
 def test_first_call_with_a_new_person_is_named_but_confirmed_before_the_summary(store: ProfileStore):
     o = run(store, [Voice("S1", axis(3), 40.0)], [Person("Kunde, Karl", "karl@kunde.de")])["S1"]
     assert o.name == "Kunde, Karl" and o.learn == "sole" and o.confirm
-    p = Params()
+    p = Params(policy="uncertain")
     p.confirm_below = 0.0  # switched off: never asks
     cands, others = build_candidates([Person("Kunde, Karl", "karl@kunde.de")], [Person("Kunde, Karl", "karl@kunde.de")],
                                      [], [])
@@ -77,8 +79,14 @@ def test_first_call_with_a_new_person_is_named_but_confirmed_before_the_summary(
 
 def test_wrong_voice_in_a_one_to_one_never_reaches_the_invitees_profile(tmp_path: Path, store: ProfileStore):
     """Call 1 teaches Karl; in call 2 a stranger speaks instead: Karl's profile must stay as it was, and in
-    call 3 (Karl + Anna) the stranger must not be recognised as Karl."""
-    pipeline, _, _ = make_pipeline(store)
+    call 3 (Karl + Anna) the stranger must not be recognised as Karl. (Policy "uncertain"; the default of 0.5.2
+    names the stranger Karl - the accepted risk - but Karl's profile stays unchanged just the same, see
+    test_speakers_052.py.)"""
+    from tests.test_pipeline import short_cfg
+
+    cfg = short_cfg()
+    cfg.speakers.ask_policy = "uncertain"
+    pipeline, _, _ = make_pipeline(store, cfg=cfg)
     r1 = recording_with_voices(tmp_path / "k1", 760, 770)
     set_participants(r1, [Person("Kunde, Karl", "karl@kunde.de")])
     pipeline.run(r1)
@@ -160,8 +168,11 @@ def test_chain_shows_the_dialog_and_the_summary_waits_for_unconfirmed_names(tmp_
 def test_unconfirmed_count_reaches_the_chain_and_taking_it_over_confirms(tmp_path: Path, store: ProfileStore):
     from callrec.library import read_info, status_description
     from callrec.postcall import _unassigned_with_text
+    from tests.test_pipeline import short_cfg
 
-    pipeline, _, _ = make_pipeline(store)
+    cfg = short_cfg()
+    cfg.speakers.ask_policy = "uncertain"  # the 0.4.1 gate (the default of 0.5.2 does not ask here)
+    pipeline, _, _ = make_pipeline(store, cfg=cfg)
     rec = recording_with_voices(tmp_path / "k", 760, 770)
     set_participants(rec, [Person("Kunde, Karl", "karl@kunde.de")])
     pipeline.run(rec, {"finalize", "transcribe", "diarize", "identify", "render"})

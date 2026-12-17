@@ -222,16 +222,17 @@ def test_one_to_one_with_a_declined_attendee_is_named_and_learned(tmp_path: Path
     pipeline.run(rec)
     sp = {sid: s for sid, s in rec.load_speakers().items() if sid != "ME"}
     assert list(sp) == ["S1"] and sp["S1"].name == "Kunde, Karl" and sp["S1"].rule == "single"
-    # no voice evidence yet (first call with Karl): named, but to be confirmed before the summary
-    assert sp["S1"].needs_confirmation
+    # no voice evidence yet (first call with Karl): 0.5.2 - absence of evidence is no reason to ask
+    assert not sp["S1"].needs_confirmation
     karl = store.find("Kunde, Karl", "karl@kunde.de", "fake-embedder")
     assert karl is not None and [c.source for c in karl.contributions] == ["sole"]
     assert [h["how"] for h in karl.history] == ["single"]
     ident = rec.load_meta()["processing"]["identification"]
     assert ident["rule"] == "participants-v3" and ident["expected"] == 1
-    assert ident["decisions"]["S1"]["decision"] == "named" and ident["decisions"]["S1"]["confirm"] is True
+    assert ident["decisions"]["S1"]["decision"] == "named" and ident["decisions"]["S1"]["confirm"] is False
     assert "einzige weitere Person" in recognition_text(rec)
-    assert "vor der Zusammenfassung bitte bestätigen" in recognition_text(rec)
+    assert "ohne Stimmvergleich" in recognition_text(rec)
+    assert "vor der Zusammenfassung bitte bestätigen" not in recognition_text(rec)
 
 
 def test_declined_attendee_who_joins_is_not_merged_into_the_invitee(tmp_path: Path, store: ProfileStore):

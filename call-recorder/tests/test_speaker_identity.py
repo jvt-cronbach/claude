@@ -329,13 +329,15 @@ def test_trackcheck_little_speech_echo_and_own_voice_on_remote():
     turns = [SpeakerTurn(0, 200, "S1"), SpeakerTurn(299, 400, "S2")]
     rep = trackcheck.check(_asr(mic), remote, turns, {}, None)
     assert set(rep.self_suspects) == {"S2"} and "Sprecher 2" in rep.warnings[-1] and len(rep.warnings) == 1
+    # 0.5.2: without a measured direction this is only a hint - it never blocks naming
+    assert not rep.measured_self("S2") and "möglicherweise" in rep.warnings[-1]
     # partial leakage of the other side into the microphone
     rep = trackcheck.check(_asr(mic + [(t + 0.2, w) for t, w in remote_words[:30]]), _asr(remote_words),
                            [SpeakerTurn(0, 200, "S1")], {}, None)
-    assert not rep.mic_unreliable and "Teil der Gegenseite" in rep.warnings[0]
-    # embedding similarity alone also flags it
+    assert not rep.mic_unreliable and "auch auf dem Mikrofon zu hören" in rep.warnings[0] and rep.mic_echo
+    # embedding similarity alone also flags it (as a hint)
     rep = trackcheck.check(_asr(mic), _asr(remote_words), [SpeakerTurn(0, 200, "S1")], {"S1": onehot(3)}, onehot(3))
-    assert "S1" in rep.self_suspects
+    assert "S1" in rep.self_suspects and not rep.measured_self("S1")
 
 
 def test_envelope_correlation():

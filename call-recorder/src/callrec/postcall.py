@@ -4,9 +4,10 @@ After a stop the user is asked once "Aufnahme beendet – jetzt vollständig ver
 the steps as checkboxes. "Vollständig verarbeiten" runs, as one chain:
 
     transcribe (+ speaker separation/recognition)
-    -> IF a speaker with text is still unassigned, or an automatic name is uncertain
-       (``speakers.confirm_below``): the assignment dialog (with "Überspringen")
-    -> summary (so the names are in it) - not while an uncertain automatic name is unconfirmed
+    -> IF a speaker with text is still unassigned, or an automatic name is flagged for confirmation
+       (``speakers.ask_policy``: by default only on contradiction): the assignment dialog (with "Überspringen")
+    -> summary (so the names are in it) - not while a flagged automatic name is unconfirmed
+       (``ask_policy = "never"``: no dialog, the summary never waits; open voices stay "Sprecher n")
     -> hand-over of the summary to SharePoint
 
 The hand-over in this chain is authorised by the user's choice for this recording in that
@@ -124,6 +125,7 @@ class ProcessingChain:
         shutting_down: Callable[[], bool] = lambda: False,
         run_in_background: Callable[[Callable[[], None]], None] | None = None,
         auto_handoff_allowed: Callable[[], bool] = lambda: True,
+        ask_policy: Callable[[], str] = lambda: "contradiction",
     ) -> None:
         self.submit = submit
         self.post = post
@@ -137,6 +139,7 @@ class ProcessingChain:
         # mode "full" + handoff_without_asking still switched on? (checked again at the hand-over,
         # e.g. for a chain resumed after the setting was switched off)
         self.auto_handoff_allowed = auto_handoff_allowed
+        self.ask_policy = ask_policy  # speakers.ask_policy, read at each stage (a changed setting applies at once)
         self.run_in_background = run_in_background or (
             lambda fn: threading.Thread(target=fn, name="chain-handoff", daemon=True).start())
         self._lock = threading.Lock()
@@ -238,13 +241,16 @@ class ProcessingChain:
         if stage == STAGE_PROCESS:
             self.submit(rec, plan.process_steps(), lambda job, res, err: self._job_done(rec, stage, res, err, job))
         elif stage == STAGE_REVIEW:
-            n = self.unassigned(rec)
+            never = self.ask_policy() == "never"
+            n = 0 if never else self.unassigned(rec)
+            if never:
+                self._log(rec, "Sprecherzuordnung nicht gezeigt („Nie nachfragen“)")
             if n <= 0:
                 self._next(rec, STAGE_REVIEW)
                 return
             self.post(lambda: self._do_review(rec))
         elif stage == STAGE_SUMMARY:
-            n = _unconfirmed(rec)
+            n = 0 if self.ask_policy() == "never" else _unconfirmed(rec)
             if n > 0:
                 # an uncertain automatic name (speakers.confirm_below) must not reach the summary - and through
                 # it the assistant - unchecked: wait until it is confirmed in "Sprecher zuordnen"

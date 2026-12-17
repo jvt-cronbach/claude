@@ -831,8 +831,17 @@ weg“ zählt danach erst wieder, wenn Teams das Mikrofon erneut aktiv nutzt.
 
 Alles ist unter *Einstellungen → Aufnahme-Ende* einstellbar (Abschnitt 13). In `meta.json` steht unter
 `recording.stop`, **warum und wann** die Aufnahme endete (`reason`: `manual`, `call_ended`, `silence`,
-`max_duration`, `app_quit`; `by`: `user` oder `automatic`; `at`; `detail`), unter `recording.autostop` die
+`max_duration`, `app_quit`, `device_lost`, `sleep`; `by`: `user` oder `automatic`; `at`; `detail`), unter `recording.autostop` die
 erkannte Anruf-App und jede Nachfrage mit Ihrer Reaktion.
+
+**Ruhezustand (seit 0.5.2).** Geht der PC während einer Aufnahme in den Ruhezustand (Deckel zu,
+Energiesparen), endet die Aufnahme **am Beginn des Ruhezustands**: Beim Aufwachen erkennt CallRecorder den
+Zeitsprung (Windows zählt die Schlafzeit getrennt), beendet die Aufnahme mit `reason = "sleep"` und kürzt
+beide Spuren auf die Zeit davor (`recording.cut_at_s`, verschlafene Zeit in `recording.slept_s`). Es
+entstehen keine Stunden Stille, keine Meldung „Gegenseite fehlt“ für die Schlafzeit, und auch eine
+Höchstdauer, die erst beim Aufwachen auslöst, wird als Ruhezustand verbucht. Ging das Gespräch weiter,
+bitte neu starten. Verarbeitungszeiten zählen die Schlafzeit ebenfalls nicht mit. Aufnahmen aus 0.5.1, die
+schon über einen Ruhezustand hinweg verarbeitet wurden, werden nicht nachträglich gekürzt.
 
 Grenzen: Wird nach dem Gespräch im Raum weitergesprochen und es war **kein** Teams-Gespräch, ist keine Spur
 still – dann greift erst die Höchstdauer. Ein Tastenklick o. Ä. über −45 dBFS setzt die Stille zurück
@@ -883,7 +892,8 @@ Nach der Verarbeitung öffnet sich – falls es unbekannte Stimmen gibt – der 
   gleichzeitig), etwa 8–15 s mit etwas Rand; gibt es keine so lange Stelle, werden die längsten
   Beiträge mit kurzen Pausen aneinandergehängt. Angezeigt werden die Länge der Probe und die gesamte
   Sprechzeit; **„Weiteres Beispiel“** spielt eine andere Stelle (Probendateien liegen nur kurz in einem
-  temporären Ordner und werden beim Schließen gelöscht),
+  temporären Ordner und werden beim Schließen gelöscht). Gibt es für eine Stimme keine Hörprobe (fehlende
+  Audiodateien), ist „Anhören“ ausgegraut und der Grund steht daneben,
 - Auswahlliste mit den **Teilnehmenden dieses Termins** (noch nicht zugeordnete zuerst); freie Eingabe
   ist möglich – die Person wird dann als Teilnehmende der Aufnahme ergänzt,
 - klingt eine Stimme wie jemand, der **nicht** eingeladen war, steht das nur als Vorschlag
@@ -923,9 +933,11 @@ manuellen Zuordnungen bleiben immer), von Ihnen im Dialog zugeordnet – oder ei
 und optionale Teilnehmende ohne Zusage zählen nicht als erwartete Stimme. Die Regeln, in dieser Reihenfolge:
 
 1. **Genau eine weitere erwartete Person, genau eine Stimme** (`single_participant_rule`): Die Stimme
-   bekommt deren Namen – auch ohne Stimmprofil – und das Profil lernt daraus (ab `min_learn_speech_s`,
-   12 s). Klingt die Stimme klar nach einer anderen bekannten, nicht eingeladenen Person, bleibt der Name,
-   aber das Profil lernt nichts, und der Dialog zeigt „klingt eher wie …“.
+   bekommt deren Namen – auch ohne Stimmprofil, **ohne Rückfrage** (seit 0.5.2, siehe „Nachfragen“). Gefragt
+   wird nur bei einem Widerspruch: Eine andere bekannte, nicht eingeladene Stimme passt kalibriert deutlich
+   besser („klingt eher wie …“), oder ein ausgereiftes Stimmprofil der eingeladenen Person passt deutlich
+   nicht („statt … kam jemand anderes?“). Das Profil lernt daraus mit geringem Gewicht (ab
+   `min_learn_speech_s`, 12 s), nie, wenn etwas dagegen spricht.
 2. **Stimmprofil**: Es konkurrieren nur die Teilnehmenden. Gesucht ist die beste Gesamtverteilung der
    Stimmen auf die Personen (jede Person höchstens einmal). Ein Name wird vergeben, wenn die Ähnlichkeit
    mindestens `match_threshold` (0,45) erreicht und jede andere, fast gleich gute Verteilung diese
@@ -937,9 +949,14 @@ und optionale Teilnehmende ohne Zusage zählen nicht als erwartete Stimme. Die R
 3. **Ausschluss** (`elimination_rule`): Sind alle erwarteten Personen bis auf eine erkannt und ist genau
    eine Stimme übrig, bekommt sie diesen Namen – außer sie ähnelt einer schon benannten Stimme dieses
    Gesprächs (vermutlich dieselbe Person, in zwei Stimmen geteilt) oder klingt klar nach jemand anderem.
+   Passt die übrige Stimme fast so gut zum Profil einer schon benannten Person (bei einem noch nicht
+   ausgereiften Profil: bis 0,15 darunter), wird gefragt („vertauscht?“).
 4. **Alles Übrige** bleibt offen, aber mit dem wahrscheinlichsten Namen und seiner Ähnlichkeit
    vorbelegt; *Alle Vorschläge übernehmen* bestätigt sie mit einem Klick. Ohne Teilnehmerliste wird nur
    eine bekannte Stimme vorbelegt, die klar am nächsten ist (≥ 0,70).
+5. **Spontanes Gespräch ohne Termin** (seit 0.5.2): Genau eine Stimme der Gegenseite, die kalibriert klar
+   zu einem ausgereiften Stimmprofil passt (und klar vor allen anderen liegt), bekommt dessen Namen
+   (Regel „bekannte Stimme“, lernt nichts dazu).
 
 Weitere Bedingungen: mindestens `min_match_speech_s` (6 s) Sprache ohne Überlappung (Stimmmerkmale
 werden nur aus Abschnitten ohne gleichzeitiges Sprechen anderer gebildet); Ihre eigene Identität wird nie
@@ -947,6 +964,66 @@ einem Sprecher der Gegenseite zugeordnet; „nie automatisch“ je Person schalt
 für sie ab. **Warum** eine Stimme (nicht) erkannt wurde – Kandidaten, Werte, entscheidende Regel, wie weit
 unter der Schwelle, gegen wen der Abstand fehlte – steht im Dialog unter „Warum?“, in den Details unter
 *Weitere … → Warum (nicht) erkannt?* und mit `callrec speakers "<Ordner>" --explain`.
+
+**Nachfragen (seit 0.5.2).** *Einstellungen → Sprecher → Nachfragen* (`speakers.ask_policy`):
+
+- **Nachfragen nur bei Widerspruch (Standard)** – automatische Namen werden ohne Rückfrage vergeben; der
+  Dialog kommt nur für offene Stimmen und bei positivem Gegenbeweis (andere bekannte Stimme passt klar
+  besser, ausgereiftes Profil passt klar nicht, „vertauscht?“).
+- **Nachfragen bei Unsicherheit** – das Verhalten bis 0.5.1: jede automatische Zuordnung unter 0,75 (und
+  jede Regel ohne Stimmvergleich) wird vor der Zusammenfassung bestätigt.
+- **Nie nachfragen** – kein Dialog; was offen bleibt, steht als „Sprecher n“ im Transkript, die
+  Zusammenfassung wartet nie.
+
+Ein bisher eingestelltes `confirm_below = 0.75` (der alte Standard) wird einmalig zu „nur bei Widerspruch“,
+ein geänderter Wert zu „bei Unsicherheit“ (`0` zu „Nie“); die Einstellung lässt sich nicht per Preset
+setzen. **Jeder automatische Name bleibt sichtbar:** Der Transkriptkopf nennt ihn mit Regel und Beleg
+(„Automatisch benannt: Anna – einzige weitere Person (ohne Stimmvergleich)“), der Dialog zeigt ihn unter
+„Warum?“, und eine Korrektur ist ein Klick in „Sprecher zuordnen“ – sie nimmt alles zurück, was das Profil
+aus diesem Gespräch automatisch gelernt hatte.
+
+**Restrisiko** (gemessen, siehe „Abwägung“ unten): Nimmt statt der eingeladenen Person jemand Unbekanntes
+teil, dessen Stimme kein Profil hat, steht im Gespräch zu zweit der Name der eingeladenen Person im
+Transkript und in der Zusammenfassung – markiert als automatisch, aber ungeprüft. In den Testreihen mit
+offenem Headset traf das 3 von 100 Gesprächen (0.5.1: 0) – fast ausschließlich solche, in denen statt der
+eingeladenen Person jemand anderes teilnahm; in einer absichtlich schweren Reihe mit vielen solchen Fällen
+und Fast-Doppelgängern 18 von 100. `callrec speakers report` zeigt, wie oft das bei Ihnen vorkommt. Wer das nicht hinnehmen will, wählt „Nachfragen bei Unsicherheit“.
+
+**Kalibrierung und Reife (seit 0.5.2).** Rohe Ähnlichkeiten taugen schlecht als feste Schwelle (über ein
+anderes Gerät erreicht dieselbe Person nur 0,36–0,66, zwei verschiedene Personen über dasselbe Gerät bis
+0,75). Deshalb wird jede Ähnlichkeit an den *eigenen* Daten kalibriert: Ein Profil wird mit den übrigen
+Profilen dieses PCs verglichen (t-Normierung: Wie weit liegt die Stimme über dem, was andere Stimmen bei
+diesem Profil typischerweise erreichen?). Gemessen an 421 Stimmen von 14 Personen aus allen Testreihen sinkt die Gleichfehlerrate (gleich viele
+falsche Annahmen wie falsche Ablehnungen) damit von 30 % auf 26 % bei 3 Proben je Profil, von 17 % auf
+13 % bei 10 und von 12 % auf 10 % bei 20 Proben. Pro-Person-Schwellen und getrennte Werte je Gerät brachten nichts und sind nicht umgesetzt.
+Ein Profil gilt als **ausgereift** ab 6 bestätigten (oder durch übereinstimmende Wiederholung belegten)
+Proben von mindestens 2 Geräten bzw. 10 von einem Gerät; erst dann darf „passt deutlich nicht“ eine Frage
+auslösen, und erst dann benennt es spontane Gespräche. Kalibriert wird erst ab 4 weiteren Profilen; vorher
+gelten die festen Werte. *Stimmprofile verwalten* zeigt den Reifegrad je Profil.
+
+**Abwägung (Testreihen, 0.5.1 gegen 0.5.2).** Synthetische Gespräche mit echten wespeaker-Stimmmerkmalen über
+Teams-ähnliche Wege; das offene Headset (Gegenseite 20 dB leiser und 120 ms später auf dem Mikrofon, die
+Transkription hört gut die Hälfte ihrer Wörter dort mit) ist die Standardbedingung. „Ungeprüft falsch“ =
+ein falscher automatischer Name in einem Gespräch, für das kein Dialog kam (er landet so in der
+Zusammenfassung).
+
+| Reihe (Gespräche) | Version | Dialoge je 100 | Klicks zum Auswählen je 100 | falsche autom. Namen je 100 | Gespräche mit ungeprüft falschem Namen je 100 | davon „jemand anderes kam“ | Zweiergespräche mit Dialog |
+|---|---|---|---|---|---|---|---|
+| alltagsnah (66) | 0.5.1 | 91 | 102 | 1,5 | 0 | – | 34 von 39 |
+| alltagsnah (66) | 0.5.2 Standard | 36 | 29 | 9,1 | 4,5 | 3 von 3 | 3 von 39 |
+| alltagsnah (66) | 0.5.2 „bei Unsicherheit“ | 73 | 29 | 4,5 | 0 | – | 24 von 39 |
+| ausgereifte Profile, 10–30 Proben je Kontakt (120) | 0.5.1 | 95 | 98 | 5,0 | 0 | – | 67 von 72 |
+| ausgereifte Profile (120) | 0.5.2 Standard | 42 | 18 | 5,8 | 2,5 | 3 von 3 | 6 von 72 |
+| ausgereifte Profile (120) | 0.5.2 „bei Unsicherheit“ | 88 | 21 | 7,5 | 0 | – | 58 von 72 |
+| absichtlich schwer: viele Vertretungen, Doppelgänger (90) | 0.5.1 | 96 | 139 | 7,8 | 0 | – | 41 von 44 |
+| absichtlich schwer (90) | 0.5.2 Standard | 59 | 36 | 27,8 | 17,8 | 14 von 16 | 11 von 44 |
+
+Ohne Übersprechen auf dem Mikrofon sind die Werte für 0.5.2 praktisch gleich; 0.5.1 fragte dort in 86 von
+100 alltagsnahen Gesprächen. Die vielen Rückfragen von 0.5.1 mit offenem Headset kamen vor allem daher,
+dass die Stimme der Gegenseite als „vermutlich die eigene Stimme“ ausgeblendet wurde (in den
+Zweiergesprächen der Reihe in rund der Hälfte der Fälle). Die restlichen Dialoge von 0.5.2 betreffen vor
+allem Gespräche mit mehreren Personen, deren Stimmen sich nicht eindeutig verteilen lassen, und
+Gespräche ohne Teilnehmerliste.
 
 **Warum die Werte so sind.** Gemessen mit dem wespeaker-Modell an synthetischen Stimmen über
 Teams-ähnliche Wege (Opus 12–24 kbit/s, Bluetooth-Schmalband, GSM, Laptop-Mikrofon mit Hall, Rauschen):
@@ -976,7 +1053,12 @@ Namen werden robust verglichen: per E-Mail, wenn beide Seiten eine haben, sonst 
 haben, oder aus einem Gespräch mit genau einer weiteren Person (jeweils mit mindestens
 `min_learn_speech_s` = 12 s Sprache). Eine automatische Erkennung per Stimmprofil fügt eine weitere
 Stimmprobe hinzu, wenn sie sicher war (≥ `auto_update_threshold` = 0,55 und doppelter Vorsprung) – mit
-halbem Gewicht. Ein eingetippter Vorname („Anna“) wird bei der Teilnehmerin „Müller, Anna“ zu dieser
+geringerem Gewicht (seit 0.5.2: Proben aus der Regel „einzige weitere Person“ zählen halb, aus der
+Stimmprofil-Erkennung ein Drittel, bestätigte voll). Nichts wird gelernt, wenn kalibriert etwas dagegen
+spricht. Eine unbestätigte Probe, die mit mindestens zwei anderen Aufnahmen derselben Person klar
+übereinstimmt, zählt für die Reife wie eine bestätigte – so reift ein Profil durch wiederholte stimmige
+Gespräche ohne Klicks. Eine Korrektur entfernt alles, was das betreffende Gespräch automatisch zum falschen
+Profil beigetragen hat. Ein eingetippter Vorname („Anna“) wird bei der Teilnehmerin „Müller, Anna“ zu dieser
 Person; ein früher eingetipptes Profil wird einmal vorgeschlagen und nach Ihrer Bestätigung mit der
 Kalenderidentität verknüpft. *Stimmprofile verwalten* zeigt je Person, wie oft sie zuletzt automatisch
 erkannt bzw. von Ihnen zugeordnet oder korrigiert wurde, Zahl und Herkunft der Stimmproben und die letzten
@@ -1011,17 +1093,31 @@ Zuordnungen neu aufgebaut. Die bisherige `speakers.json` wird unter `data\archiv
 manuelle Zuordnungen bleiben sonst unverändert. Ohne diesen Klick wird kein altes Transkript verändert.
 
 **Mikrofonspur prüfen.** Nach der Sprechertrennung prüft CallRecorder, ob die Mikrofonspur plausibel
-Ihre Stimme enthält, und warnt im Transkriptkopf, im Hauptfenster und im Dialog, wenn
+Ihre Stimme enthält. Seit 0.5.2 wird dafür die **Richtung** gemessen: Für jede Stimme der Gegenseite
+vergleicht CallRecorder den Lautstärkeverlauf beider Spuren in 20-ms-Schritten – wie laut die Stimme auf dem
+Mikrofon ankommt (gemessen an Ihrer eigenen Sprechlautstärke) und ob sie dort *später* (Gegenseite auf dem
+Mikrofon: offenes Headset, Lautsprecher) oder *früher* (Ihre Stimme auf der Gegenseite: Mithören/Sidetone)
+erscheint.
 
-- die Mikrofonspur kaum Sprache enthält, die Gegenseite aber viel (falsches/stummes Mikrofon),
-- die Mikrofonspur im Wesentlichen ein Echo der Gegenseite ist oder Teile davon enthält (Lautsprecher
-  statt Headset, Bluetooth-Freisprechprofil, „Abhören“) – erkannt an gleichen Wörtern zur gleichen Zeit
-  auf beiden Spuren und am Lautstärkeverlauf,
-- Ihre Stimme auf der Spur der Gegenseite als „Sprecher n“ auftaucht (Mithören/Sidetone) – erkannt an
-  den gleichen Wörtern bzw. am Stimmvergleich mit der Mikrofonspur; dieser Sprecher wird nie automatisch
-  jemandem zugeordnet.
+- **Offenes Headset (z. B. Knochenschall wie Shokz OpenRun)** – der Normalfall: Die Gegenseite ist leise
+  (mindestens 9 dB unter Ihrer Stimme) und etwas später auf dem Mikrofon zu hören. Das ist kein Fehler und
+  löst keine Warnung aus, nur einmalig einen ruhigen Hinweis. Wörter der Gegenseite, die die Transkription
+  dadurch auch auf Ihrer Spur erkannt hat, werden dort entfernt und stehen nur einmal, bei der Gegenseite;
+  der Transkriptkopf vermerkt „Eigene Spur bereinigt“. Ihr eigenes Stimmprofil wird nur aus Stellen
+  gebildet, an denen allein das Mikrofon aktiv ist – die Gegenseite gelangt nie hinein.
+- **Lautes Echo** (Lautsprecher, Bluetooth-Freisprechen, „Abhören“): Die Gegenseite ist fast so laut wie
+  Sie oder die Mikrofonspur ist im Wesentlichen eine Kopie – dann warnt CallRecorder im Transkriptkopf, im
+  Hauptfenster und im Dialog, mit der wahrscheinlichen Ursache und wo das Mikrofon geändert wird.
+- **Mikrofon ohne Sprache**, während die Gegenseite viel spricht (falsches/stummes Mikrofon): Warnung.
+- **Ihre Stimme auf der Spur der Gegenseite** (Mithören/Sidetone): nur wenn gemessen (laut genug und
+  *früher* auf dem Mikrofon) wird dieser Sprecher als „eigene Stimme“ geführt. Hinweise ohne Messung (gleiche
+  Wörter, ähnliche Stimme) blenden **nie** eine Stimme aus: Sie wird normal zugeordnet, der Dialog zeigt
+  nur einen Hinweis mit „Das bin ich“.
 
-Die Meldung nennt die wahrscheinliche Ursache und wo das Mikrofon geändert wird.
+Bis 0.5.1 wurde eine Stimme der Gegenseite schon auf Verdacht als „vermutlich die eigene Stimme“
+ausgeblendet. Mit einem offenen Headset traf das gerade Zweiergespräche: Das Vergleichsprofil Ihrer Stimme
+enthielt die Gegenseite mit. *Sprecher neu erkennen* repariert solche Aufnahmen (der Lautstärkeverlauf wird
+dafür einmalig aus dem Audio berechnet); `callrec speakers report` zählt, wie viele Stimmen betroffen waren.
 
 **Geschwindigkeit.** Die Sprechertrennung nutzt automatisch so viele Rechen-Threads, wie physische
 Kerne vorhanden sind (minus einen, höchstens 8; während einer laufenden Aufnahme etwa die Hälfte).
@@ -1601,6 +1697,8 @@ Umgebung):
 | `gpu [--recheck]` | ob eine NVIDIA-GPU nutzbar ist und welches Gerät/Modell die Transkription verwendet |
 | `repair <Ordner>` | unterbrochene Aufnahme reparieren und Audio abschließen |
 | `speakers <Ordner>` | erkannte Sprecher anzeigen |
+| `speakers report [--last N] [--names] [--out DATEI]` | Auswertung der Sprechererkennung über die letzten N Aufnahmen (Standard 50): Gründe für Rückfragen, Teilnehmerzahlen, Zweiergespräche, Statistik je Kontakt, als „eigene Stimme“ ausgeblendete Stimmen, Vergleich alte/neue Regeln; schreibt eine anonymisierte JSON-Datei nach `%LOCALAPPDATA%\CallRecorder\diagnostics` (`--names`: mit Namen) |
+| `speakers rebind --from JJJJ-MM-TT --to JJJJ-MM-TT [--apply]` | Termine neu zuordnen und Sprecher neu erkennen: findet Aufnahmen mit veraltetem Termin (falscher Tag), zeigt die Änderungen; `--apply` sichert vorher und wendet sie an |
 | `assign <Ordner> S1="Anna Beispiel" S2="Bernd" [--no-profile] [--resummarize]` | Sprecher zuordnen (ohne Dialog) |
 | `review <Ordner>` | Zuordnungsdialog öffnen |
 | `profiles list \| delete <Name/E-Mail/ID> \| delete-all` | Stimmprofile verwalten |
@@ -1647,6 +1745,7 @@ Wichtige Einstellungen:
 | `diarization.num_threads` | `0` | Rechen-Threads der Sprechertrennung; `0` = automatisch (physische Kerne − 1, höchstens 8; während einer Aufnahme etwa die Hälfte). Der wirksame Wert steht unter *Einstellungen → Sprecher* und in `meta.json` (`processing.diarization.timing`) |
 | `update.check_daily` | `true` | einmal täglich nach einer freigegebenen Version sehen und nur benachrichtigen |
 | `update.repo_url` / `update.branch` | dieses Repository | Update-Quelle (nur `https://github.com/…`; nur in `config.toml`) |
+| `speakers.ask_policy` | `contradiction` | Nachfragen: `contradiction` = nur bei Widerspruch, `uncertain` = bei Unsicherheit (bis 0.5.1), `never` = nie (Abschnitt 8). Ersetzt `confirm_below`; nie per Preset |
 | `speakers.match_scope` | `participants` | `participants` = automatisch nur Teilnehmende dieser Aufnahme; `all_profiles` = alle Profile (früheres Verhalten). Nur in `config.toml`/Einstellungen, nie per Preset |
 | `speakers.match_threshold` / `match_margin` | `0.45` / `0.06` | Schwelle für die Wiedererkennung unter den Teilnehmenden; Vorsprung vor der nächstbesten Verteilung der Stimmen auf die Teilnehmenden |
 | `speakers.alone_threshold` / `guard_margin` | `0.6` / `0.1` | Schwelle ohne Vergleichsmöglichkeit; so viel näher muss ein Profil einer nicht eingeladenen Person sein, um eine Zuordnung zu verhindern |

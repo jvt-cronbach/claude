@@ -138,15 +138,14 @@ class WebDialogPort:
 
         data = speaker_review(rec, profiles, speaker_cfg, in_chain=in_chain, can_handoff=handoff is not None,
                               can_allow_more=allow_more is not None)
-        if self.samples is not None:
-            self.samples.register(rec, data)
+        token = self.samples.register(rec, data) if self.samples is not None else None
         allowed_ids = {r["id"] for r in data["rows"]}
         try:
             return self._review_loop(rec, profiles, rerender, resummarize, handoff, in_chain, speaker_cfg,
                                      allow_more, data, allowed_ids)
         finally:
             if self.samples is not None:
-                self.samples.release()
+                self.samples.release(token)
 
     def _review_loop(self, rec: Recording, profiles: Any, rerender: Callable[[], object],
                      resummarize: Callable[[], object], handoff: Callable[[], object] | None, in_chain: bool,
@@ -318,7 +317,9 @@ class WebDialogPort:
     def manage_profiles(self, profiles: Any, rebuild: Callable[[str], str] | None = None,
                         recordings_root: Any = None, reidentify: Callable[[], object] | None = None,
                         repair: Callable[[], object] | None = None,
-                        restore: Callable[[], object] | None = None) -> None:
+                        restore: Callable[[], object] | None = None,
+                        report: Callable[[], object] | None = None,
+                        rebind: Callable[[], object] | None = None) -> None:
         self.navigate("settings", {"page": "profiles"})
 
     def edit_settings(self, base: Any, mics: list[str], outs: list[str], save: Callable[[Any], None],
@@ -348,44 +349,105 @@ class WebDialogPort:
         return str(choice) if choice in {k for k, _l in RETENTION_CHOICES} else "later"
 
 
+class NoSample(ValueError):
+    """No passage can be played for this voice (expected; shown to the user, not logged as an error)."""
+
+
+NO_SAMPLE_TEXT = "Für diese Stimme gibt es keine Hörprobe."
+
+
 class SampleClips:
-    """Speaker samples of the open review dialog as WAV clips (:class:`callrec.ui.clips.ClipStore`),
+    """Speaker samples of the open review dialog(s) as WAV clips (:class:`callrec.ui.clips.ClipStore`),
     served to the page by the loopback server only under an unguessable name; removed again (file and
-    registration) when superseded, when the dialog closes and at the exit."""
+    registration) when superseded, when the dialog closes and at the exit.
+
+    0.5.2: every open dialog registers under its own token and only its own entries go when it closes.
+    Before, closing one review dialog (e.g. "Sprecher zuordnen" opened from the list while the dialog of
+    the processing chain for the same recording was still open) wiped the samples of the other one, whose
+    "Anhören" then failed on every click. A voice not (or no longer) registered is looked up again from
+    the recording (``rec``) instead of failing."""
 
     def __init__(self, publish: Callable[[Path], str], unpublish: Callable[[Path], None] = lambda p: None) -> None:
         from callrec.ui.clips import ClipStore
 
         self.publish = publish
         self.store = ClipStore(on_remove=unpublish)
-        self._samples: dict[tuple[str, str], tuple[Path, str, list[Any], float]] = {}
+        self._samples: dict[str, dict[tuple[str, str], tuple[Path, str, list[Any], float]]] = {}
         self._lock = threading.Lock()
 
-    def register(self, rec: Recording, data: dict[str, Any]) -> None:
+    def register(self, rec: Recording, data: dict[str, Any]) -> str:
+        token = uuid.uuid4().hex
+        entries: dict[tuple[str, str], tuple[Path, str, list[Any], float]] = {}
+        for row in [data.get("me") or {}, *data.get("rows", [])]:
+            samples = row.pop("_samples", None)
+            track = str(row.pop("_track", "remote"))
+            if samples and "id" in row:
+                entries[(rec.folder.name, str(row["id"]))] = (rec.folder, track, list(samples),
+                                                              float(row.get("talk_s") or 0.0))
         with self._lock:
-            for row in [data.get("me") or {}, *data.get("rows", [])]:
-                samples = row.pop("_samples", None)
-                track = str(row.pop("_track", "remote"))
-                if samples:
-                    self._samples[(rec.folder.name, str(row["id"]))] = (rec.folder, track, list(samples),
-                                                                        float(row.get("talk_s") or 0.0))
+            self._samples[token] = entries
+        return token
 
-    def url(self, rec_id: str, speaker_id: str, step: int = 0) -> dict[str, Any]:
+    def _find(self, key: tuple[str, str]) -> tuple[Path, str, list[Any], float] | None:
         with self._lock:
-            entry = self._samples.get((str(rec_id), str(speaker_id)))
+            for entries in reversed(list(self._samples.values())):  # the newest dialog first
+                if key in entries:
+                    return entries[key]
+        return None
+
+    def url(self, rec_id: str, speaker_id: str, step: int = 0, rec: Recording | None = None) -> dict[str, Any]:
+        key = (str(rec_id), str(speaker_id))
+        entry = self._find(key)
+        if entry is None and rec is not None:
+            entry = _lookup_sample(rec, str(speaker_id))
+            if entry is not None:
+                with self._lock:
+                    self._samples.setdefault("lookup", {})[key] = entry
         if entry is None:
-            raise ValueError("Für diese Stimme gibt es keine Hörprobe.")
+            raise NoSample(NO_SAMPLE_TEXT)
         folder, track, samples, _talk = entry
-        clip = self.store.make(folder, track, samples, (str(rec_id), str(speaker_id)), 1 if step else 0)
+        try:
+            clip = self.store.make(folder, track, samples, key, 1 if step else 0)
+        except ValueError as exc:  # no finished audio files (yet)
+            raise NoSample(str(exc)) from exc
         return {"url": self.publish(clip.path), "index": clip.index, "count": clip.count,
                 "caption": clip.caption()}
 
-    def release(self) -> None:
-        """The review dialog closed: its clips go."""
+    def release(self, token: str | None = None) -> None:
+        """A review dialog closed: its registrations go; the clip files once no dialog is open any more."""
         with self._lock:
-            self._samples.clear()
-        self.store.clear()
+            if token is None:
+                self._samples.clear()
+            else:
+                self._samples.pop(token, None)
+            if set(self._samples) <= {"lookup"}:
+                self._samples.clear()
+                empty = True
+            else:
+                empty = False
+        if empty:
+            self.store.clear()
 
     def close(self) -> None:
         self.release()
         self.store.close()
+
+
+def _lookup_sample(rec: Recording, speaker_id: str) -> tuple[Path, str, list[Any], float] | None:
+    """The passages of one voice straight from the recording (as the review dialog computes them)."""
+    from callrec.models import SELF_SPEAKER_ID
+    from callrec.review import SpeakerOverview, self_overview, speaker_overview
+
+    ov: SpeakerOverview | None
+    try:
+        if speaker_id == SELF_SPEAKER_ID:
+            ov, track = self_overview(rec), "mic"
+        else:
+            ov = next((o for o in speaker_overview(rec) if o.id == speaker_id), None)
+            track = "remote"
+    except (OSError, ValueError):
+        log.debug("Hörprobe für %s nicht ermittelbar", speaker_id, exc_info=True)
+        return None
+    if ov is None or not ov.samples:
+        return None
+    return rec.folder, track, list(ov.samples), float(ov.talk_time_s or 0.0)

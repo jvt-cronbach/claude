@@ -493,6 +493,18 @@ class WebCore:
                 text += "\n\nVorher wurde eine Sicherung angelegt („Sicherung wiederherstellen“)."
         elif action == "restore":
             text = self.loop.call(lambda: self.actions.restore_speaker_backup(ask=False)) or "Keine Sicherung vorhanden."
+        elif action in ("report", "report_names"):  # 0.5.2: why were questions asked?
+            lines, path = self.actions.speaker_report(include_names=action == "report_names")
+            text = "\n".join(lines) + f"\n\nAnonymisierte Datei gespeichert: {path}"
+        elif action in ("rebind_preview", "rebind"):  # 0.5.2: recordings of the stale-calendar days
+            rp = self.actions.rebind_plan()
+            if rp is None:
+                text = "Kein Microsoft-Kalender verbunden – erst unter „Einrichtung“ anmelden."
+            elif action == "rebind_preview" or not rp.changes:
+                return {"profiles": profiles(store, self.cfg.recordings_path()), "backup": self._backup_text(),
+                        "text": "\n".join(rp.lines()), "empty": not rp.changes}
+            else:
+                text = "\n".join(self.loop.call(lambda: self.actions.rebind_apply(rp)))
         elif action != "list":
             return {"error": "Unbekannte Aktion"}
         return {"profiles": profiles(store, self.cfg.recordings_path()), "text": text, "backup": self._backup_text()}

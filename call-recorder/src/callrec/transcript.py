@@ -86,6 +86,20 @@ def speaker_lists(utterances: list[Utterance], speakers: dict[str, SpeakerInfo])
     return spoken, unassigned, silent
 
 
+def auto_name_notes(speakers: dict[str, SpeakerInfo], spoken_ids: set[str]) -> list[str]:
+    """ "Anna Müller (einzige weitere Person des Termins, ohne Stimmvergleich)" per automatically named voice."""
+    from callrec.speakers.identify import RULE_TEXT
+
+    out = []
+    for s in speakers.values():
+        if s.source != "auto" or not s.name or s.minor or s.id not in spoken_ids:
+            continue
+        ev = f"Stimmähnlichkeit {s.score:.2f}" if s.score is not None else "ohne Stimmvergleich"
+        out.append(f"{s.name} ({RULE_TEXT.get(s.rule, s.rule or 'Stimmprofil')}, {ev}"
+                   + (", unsicher – bitte bestätigen" if s.needs_confirmation else "") + ")")
+    return out
+
+
 def render_markdown(
     title: str,
     start: datetime | None,
@@ -102,6 +116,8 @@ def render_markdown(
     self_line: str = "",
     capture_notes: list[str] | None = None,
     missing_notes: list[str] | None = None,
+    auto_notes: list[str] | None = None,
+    info_notes: list[str] | None = None,
 ) -> str:
     names = display_names(speakers)
     parts = [f"# Transkript: {title}", ""]
@@ -115,10 +131,16 @@ def render_markdown(
     spoken, unassigned, silent = speaker_lists(utterances, speakers)
     if spoken:
         parts.append("- **Sprechende:** " + ", ".join(spoken))
+    if auto_notes:
+        # 0.5.2: every automatic name stays visibly automatic, with its rule and evidence
+        parts.append("- **Automatisch benannt:** " + "; ".join(auto_notes)
+                     + " – korrigieren: „Sprecher zuordnen“ (ein Klick).")
     if self_line:
         parts.append(f"- **Eigene Spur:** {self_line}")
     for note in capture_notes or []:
         parts.append(f"- **Mikrofon prüfen:** {note}")
+    for note in info_notes or []:
+        parts.append(f"- **Eigene Spur bereinigt:** {note}")
     if unassigned:
         parts.append(
             "- **Hinweis:** " + ", ".join(s.label for s in unassigned)

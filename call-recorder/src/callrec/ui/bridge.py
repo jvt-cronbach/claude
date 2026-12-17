@@ -340,8 +340,18 @@ class Bridge:
     @safe
     def play_sample(self, rec_id: str, speaker_id: str, step: int = 0) -> dict[str, Any]:
         """``step`` 1 = "Weiteres Beispiel" (the next passage of this speaker)."""
-        self._rec(rec_id)
-        return dict(_core(self).samples.url(rec_id, str(speaker_id), 1 if step else 0))
+        from callrec.ui.webdialogs import NoSample
+
+        rec = self._rec(rec_id)
+        core = _core(self)
+        # only voices of a review dialog that is open for this recording are played
+        open_here = any(d.get("kind") == "review" and (d.get("data") or {}).get("id") == rec_id
+                        for d in core.ui.broker.open_dialogs())
+        try:
+            return dict(core.samples.url(rec_id, str(speaker_id), 1 if step else 0, rec if open_here else None))
+        except NoSample as exc:  # expected (no clean passage): a message, not an error with traceback
+            log.info("Keine Hörprobe für %s/%s", rec_id, speaker_id)
+            return {"error": str(exc)}
 
     # ------------------------------------------------------------------ recordings
     @safe

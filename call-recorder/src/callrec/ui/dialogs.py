@@ -335,8 +335,11 @@ def review_speakers(
             b2.pack(anchor="w", pady=(2, 0))
         if audio is None or not ov.samples:
             b1.state(["disabled"])
+        from callrec.ui.dto import play_reason
+
         first = ov.samples[0] if ov.samples else None
-        captions[ov.id] = tk.StringVar(value=(f"{first.count} Beispiel(e), {first.duration:.0f} s" if first else ""))
+        captions[ov.id] = tk.StringVar(value=(f"{first.count} Beispiel(e), {first.duration:.0f} s" if first
+                                              else play_reason(audio, ov)))
         ttk.Label(box, textvariable=captions[ov.id], foreground="#555").pack(anchor="w")
         return box
 
@@ -569,8 +572,10 @@ def show_text(root: Any, title: str, text: str) -> None:
 
 def manage_profiles(root: tk.Tk, profiles: ProfileStore, rebuild: Callable[[str], str] | None = None,
                     recordings_root: Path | None = None, reidentify: Callable[[], object] | None = None,
-                    repair: Callable[[], object] | None = None, restore: Callable[[], object] | None = None) -> None:
-    """``rebuild(profile_id) -> message``: rebuild a profile from your assignments in the recordings."""
+                    repair: Callable[[], object] | None = None, restore: Callable[[], object] | None = None,
+                    report: Callable[[], object] | None = None, rebind: Callable[[], object] | None = None) -> None:
+    """``rebuild(profile_id) -> message``: rebuild a profile from your assignments in the recordings.
+    ``report``: "Auswertung: Warum wurde nachgefragt?"; ``rebind``: "Termine neu zuordnen" (0.5.2)."""
     win = tk.Toplevel(root)
     win.title("Stimmprofile (biometrische Daten)")
     ttk.Label(
@@ -727,6 +732,18 @@ def manage_profiles(root: tk.Tk, profiles: ProfileStore, rebuild: Callable[[str]
             refresh()
 
         ttk.Button(bar2, text="Sicherung wiederherstellen …", command=do_restore).pack(side="left", padx=4)
+    if report is not None or rebind is not None:
+        bar3 = ttk.Frame(win)
+        bar3.pack(fill="x", **PAD)
+        if report is not None:
+            ttk.Button(bar3, text="Auswertung: Warum wurde nachgefragt? …", command=report).pack(side="left", padx=4)
+        if rebind is not None:
+            def do_rebind() -> None:
+                rebind()
+                refresh()
+
+            ttk.Button(bar3, text="Termine neu zuordnen und Sprecher neu erkennen …", command=do_rebind).pack(
+                side="left", padx=4)
     ttk.Button(bar2, text="Schließen", command=win.destroy).pack(side="right", padx=4)
     refresh()
     _modal(win)

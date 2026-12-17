@@ -26,6 +26,41 @@ STAGE_NAMES = {"finalize": "Audio", "transcribe": "Transkription", "diarize": "S
                "identify": "Sprechererkennung", "render": "Transkript", "summarize": "Zusammenfassung"}
 
 
+def _awake_reader() -> Any:
+    import sys
+    import time
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            k32 = ctypes.WinDLL("kernel32")  # type: ignore[attr-defined]
+            k32.QueryUnbiasedInterruptTime.argtypes = [ctypes.POINTER(ctypes.c_ulonglong)]
+
+            def read() -> float:
+                v = ctypes.c_ulonglong(0)
+                k32.QueryUnbiasedInterruptTime(ctypes.byref(v))
+                return v.value / 1e7
+
+            read()
+            return read
+        except Exception:  # noqa: BLE001 - fall back to the monotonic clock
+            pass
+    return time.monotonic  # Linux/macOS: does not advance while the machine is suspended
+
+
+_AWAKE: Any = None
+
+
+def awake_time() -> float:
+    """Seconds on a clock that stands still while the PC sleeps (0.5.2): processing times and their
+    estimates must not count a suspend in the middle of a step (Windows: the unbiased interrupt time)."""
+    global _AWAKE
+    if _AWAKE is None:
+        _AWAKE = _awake_reader()
+    return float(_AWAKE())
+
+
 def history_file() -> Path:
     return paths.data_dir() / "processing_history.json"
 

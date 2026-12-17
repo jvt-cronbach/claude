@@ -33,13 +33,21 @@ from callrec.models import (
     SpeakerInfo,
     SpeakerTurn,
 )
+from callrec.proctimes import awake_time
 from callrec.recording import Recording
 from callrec.review import carry_over_assignments, load_turns, mark_summary_outdated, speaker_names
 from callrec.speakers.assign import UNKNOWN, assign_remote, assign_single
 from callrec.speakers.diarize import Diarizer, Embedder, speaker_embeddings
 from callrec.speakers.profiles import AUTO_SOURCES, ProfileStore
 from callrec.summary import Summarizer, SummaryUnavailable, missing_sections, render_summary_md
-from callrec.transcript import fmt_ts, merge_utterances, render_lines, render_markdown, speaker_lists
+from callrec.transcript import (
+    auto_name_notes,
+    fmt_ts,
+    merge_utterances,
+    render_lines,
+    render_markdown,
+    speaker_lists,
+)
 from callrec.userfiles import Rule, apply_replacements
 from callrec.versions import adopt_legacy, fingerprint, latest, write_version
 
@@ -87,6 +95,23 @@ class ProcessingCancelled(RuntimeError):
 
 ProgressFn = Callable[[str, float, str], None]  # (step, fraction 0..1, message)
 AudioLoader = Callable[[Any, int], tuple[np.ndarray, int]]
+
+
+def _notice_once(text: str) -> None:
+    """Show ``text`` once in the next UI - and never again (marker in the data folder)."""
+    import hashlib
+
+    from callrec import notices, paths
+
+    try:
+        marker = paths.data_dir() / "shown-hints" / (hashlib.sha256(text.encode()).hexdigest()[:16] + ".txt")
+        if marker.exists():
+            return
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(text, encoding="utf-8")
+        notices.add(text)
+    except OSError:
+        log.debug("Hinweis nicht vorgemerkt", exc_info=True)
 
 
 def _now_iso() -> str:
@@ -178,6 +203,8 @@ def _run_id() -> str:
 class Pipeline:
     def __init__(self, cfg: Config, components: Components) -> None:
         self.cfg = cfg
+        # 0.5.2: True = never compute and store missing track envelopes (the aggregate report only reads)
+        self.readonly_signals = False
         self.c = components
         self._language: str | None = None  # one-off override for run(): "de", "en", ... or "auto"
         self._profile: str | None = None  # one-off transcription profile for run()
@@ -302,12 +329,11 @@ class Pipeline:
         extra_only = wanted <= set(EXTRA_STEPS)
         prev_status = (meta0.get("processing") or {}).get("status")
         rec.update_meta(["processing", "status"], "running")
-        import time
 
         from callrec.asr.transcriber import reset_cancel
 
         reset_cancel()
-        started = time.monotonic()
+        started = awake_time()
         steps_s: dict[str, float] = {}
         try:
             for step in (*STEPS, *EXTRA_STEPS):
@@ -320,9 +346,9 @@ class Pipeline:
                 if step == "transcribe" and "diarize" in wanted and self.parallel_diarization():
                     self._start_parallel_diarization(rec)
                 progress(step, 0.0, "")
-                t0 = time.monotonic()
+                t0 = awake_time()
                 getattr(self, f"_step_{step}")(rec, result, lambda f, m="", s=step: progress(s, f, m))
-                steps_s[step] = round(time.monotonic() - t0, 2)
+                steps_s[step] = round(awake_time() - t0, 2)
                 progress(step, 1.0, "")
                 result.steps_done.append(step)
                 if step == "render" and self._mix_pending:
@@ -346,7 +372,7 @@ class Pipeline:
         if extra_only:
             rec.update_meta(["processing", "status"], prev_status)
             return result
-        self._record_timings(rec, steps_s, time.monotonic() - started)
+        self._record_timings(rec, steps_s, awake_time() - started)
         rec.update_meta(["processing", "status"], "done")
         rec.update_meta(["processing", "last_run"], _now_iso())
         return result
@@ -370,7 +396,6 @@ class Pipeline:
     def _build_mix(self, rec: Recording) -> None:
         """The listening mix is not needed for the transcript: built after it (FLAC encoding of a
         1-h call takes several seconds)."""
-        import time
 
         from callrec.audio.finalize import audio_paths, build_mix
 
@@ -379,7 +404,7 @@ class Pipeline:
         if fa is None or fa.mix is not None:
             return
         fmt = "flac" if fa.mic.suffix == ".flac" else "opus"
-        t0 = time.monotonic()
+        t0 = awake_time()
         try:
             mix = build_mix(fa.mic, fa.remote, audio_paths(rec.folder, fmt).mic.with_name(f"mix{fa.mic.suffix}"), fmt)
             meta = rec.load_meta()
@@ -388,7 +413,7 @@ class Pipeline:
             rec.update_meta(["audio", "files"], files)
         except Exception:  # noqa: BLE001 - only for listening; the tracks are complete
             log.warning("Hörfassung (mix) nicht erstellt (%s)", rec.folder.name, exc_info=True)
-        self._timing["mix_s"] = round(time.monotonic() - t0, 2)
+        self._timing["mix_s"] = round(awake_time() - t0, 2)
 
     # -- steps ---------------------------------------------------------
     def _step_finalize(self, rec: Recording, result: ProcessResult, progress: Callable[..., None]) -> None:
@@ -398,7 +423,9 @@ class Pipeline:
                 self._mix_pending = self.cfg.audio.write_mix and existing.mix is None
                 return
         # the listening mix follows after the transcript (see _build_mix)
-        fa = finalize_recording(rec.folder, self.cfg.audio.format, False, self.cfg.audio.keep_wav)
+        cut = (rec.load_meta().get("recording") or {}).get("cut_at_s")  # 0.5.2: ended at a suspend of the PC
+        fa = finalize_recording(rec.folder, self.cfg.audio.format, False, self.cfg.audio.keep_wav,
+                                max_duration_s=float(cut) if isinstance(cut, int | float) else None)
         self._mix_pending = self.cfg.audio.write_mix
         files = {"mic": fa.mic.name, "remote": fa.remote.name}
         rec.update_meta(["audio"], {"format": self.cfg.audio.format, "files": files})
@@ -723,7 +750,6 @@ class Pipeline:
 
     def _step_diarize(self, rec: Recording, result: ProcessResult, progress: Callable[..., None]) -> None:
         import json
-        import time
 
         old_turns = load_turns(rec)
         old_speakers = rec.load_speakers()
@@ -737,16 +763,16 @@ class Pipeline:
             turns, embeddings, self_embedding, model_id, signal, timing = self._diarize_in_child(rec, result, progress)
         elif self.cfg.diarization.enabled and self.c.diarizer_factory is not None:
             fa = self._audio(rec)
-            t0 = time.monotonic()
+            t0 = awake_time()
             samples, sr = self.c.audio_loader(fa.remote, 16000)
             timing["audio_s"] = round(samples.size / sr, 1) if sr else 0.0
             if samples.size and float(np.max(np.abs(samples))) > 1e-4:
-                t1 = time.monotonic()
+                t1 = awake_time()
                 diarizer = self.c.diarizer_factory()
                 timing["num_threads"] = getattr(diarizer, "num_threads", None)
-                t2 = time.monotonic()
+                t2 = awake_time()
                 turns = diarizer.diarize(samples, sr, lambda f: progress(0.8 * f, "Sprechertrennung"))
-                t3 = time.monotonic()
+                t3 = awake_time()
                 timing.update(load_s=round(t2 - t1, 2), diarize_s=round(t3 - t2, 2))
                 embedder = None
                 if self.c.embedder_factory is not None and turns:
@@ -754,15 +780,15 @@ class Pipeline:
                     model_id = embedder.model_id
                     progress(0.85, "Stimmmerkmale")
                     embeddings = speaker_embeddings(turns, samples, sr, embedder)
-                timing["embed_s"] = round(time.monotonic() - t3, 2)
-                t4 = time.monotonic()
+                timing["embed_s"] = round(awake_time() - t3, 2)
+                t4 = awake_time()
                 progress(0.92, "Mikrofonspur prüfen")
                 self_embedding, signal = self._track_signals(rec, fa, samples, sr, embedder)
-                timing["trackcheck_s"] = round(time.monotonic() - t4, 2)
+                timing["trackcheck_s"] = round(awake_time() - t4, 2)
             else:
                 result.messages.append("Gegenseite ist stumm - keine Sprechertrennung.")
             del samples
-            timing["total_s"] = round(time.monotonic() - t0, 2)
+            timing["total_s"] = round(awake_time() - t0, 2)
             if timing.get("audio_s"):
                 timing["rtf"] = round(timing["total_s"] / timing["audio_s"], 3)
             log.info("Sprechertrennung %s: %s", rec.folder.name, timing)
@@ -810,15 +836,14 @@ class Pipeline:
         worker = self.c.speaker_worker
 
         def run() -> None:
-            import time
 
-            t0 = time.monotonic()
+            t0 = awake_time()
             try:
                 box["result"] = worker(fa.remote, PARALLEL_DIAR_THREADS, rec.data_dir,
                                        lambda f: box.__setitem__("progress", f))
             except BaseException as exc:  # noqa: BLE001 - raised again in the diarize step
                 box["error"] = exc
-            box["wall_s"] = round(time.monotonic() - t0, 2)
+            box["wall_s"] = round(awake_time() - t0, 2)
 
         th = threading.Thread(target=run, name="diarize-parallel", daemon=True)
         box["thread"] = th
@@ -836,12 +861,11 @@ class Pipeline:
     def _diarize_in_child(self, rec: Recording, result: ProcessResult, progress: Callable[..., None],
                           ) -> tuple[list[SpeakerTurn], dict[str, np.ndarray], np.ndarray | None, str,
                                      dict[str, Any], dict[str, Any]]:
-        import time
 
         from callrec.speakers.threads import effective_threads
 
         fa = self._audio(rec)
-        t0 = time.monotonic()
+        t0 = awake_time()
         box = self._join_parallel()
         if box is not None and "error" in box:
             err = box["error"]
@@ -881,7 +905,7 @@ class Pipeline:
             result.messages.append("Gegenseite ist stumm - keine Sprechertrennung.")
         self_embedding: np.ndarray | None = None
         signal: dict[str, Any] = {}
-        t4 = time.monotonic()
+        t4 = awake_time()
         progress(0.92, "Mikrofonspur prüfen")
         remote_env = None
         env_path = raw.get("envelope")
@@ -898,8 +922,8 @@ class Pipeline:
                 Path(str(env_path)).unlink()
             except OSError:
                 pass
-        timing["trackcheck_s"] = round(time.monotonic() - t4, 2)
-        timing["total_s"] = round(time.monotonic() - t0, 2)
+        timing["trackcheck_s"] = round(awake_time() - t4, 2)
+        timing["total_s"] = round(awake_time() - t0, 2)
         if timing.get("audio_s"):
             timing["rtf"] = round(float(timing.get("load_audio_s", 0) or 0) / timing["audio_s"]
                                   + float(timing.get("diarize_s", 0) or 0) / timing["audio_s"]
@@ -914,7 +938,7 @@ class Pipeline:
 
         Computed once per diarization (both need the audio) and cached in the recording; the
         identification only reads them, so re-checking the assignment never touches the audio."""
-        from callrec.speakers import trackcheck
+        from callrec.speakers import leakage, trackcheck
         from callrec.speakers.diarize import embed_spans
 
         try:
@@ -923,13 +947,20 @@ class Pipeline:
                     remote, sr = self.c.audio_loader(fa.remote, 16000)
                 remote_env = trackcheck.envelope(remote, sr)
             mic, msr = self.c.audio_loader(fa.mic, 16000)
-            corr, lag = trackcheck.envelope_correlation(trackcheck.envelope(mic, msr), remote_env)
-            signal = {"envelope_corr": round(corr, 3), "lag_s": round(lag, 2)}
+            mic_env = trackcheck.envelope(mic, msr)
+            corr, lag = trackcheck.envelope_correlation(mic_env, remote_env)
+            signal: dict[str, Any] = {"envelope_corr": round(corr, 3), "lag_s": round(lag, 2)}
+            # 0.5.2: both envelopes are kept (small: 2 bytes per 20 ms) - the direction of a leak between the
+            # tracks is judged per remote speaker at identification time, after the speaker limit
+            rec.save_envelopes(mic_env, np.asarray(remote_env))
             emb = None
             if embedder is not None:
-                spans = trackcheck.speech_spans(rec.load_asr("mic"))
+                # your voice only where the remote track is silent: the whole mic track also holds the other
+                # side when it leaks into the microphone (0.5.1 then took the remote person for you)
+                spans = leakage.mic_only_spans(trackcheck.speech_spans(rec.load_asr("mic")), np.asarray(remote_env))
                 if spans:
                     emb = embed_spans(spans, mic, msr, embedder, max_total_s=60.0, label="Mikrofonspur")
+                signal["self_embedding"] = "mic_only"
             return emb, signal
         except Exception:  # noqa: BLE001 - a diagnostic must never fail the processing
             log.warning("Prüfung der Mikrofonspur fehlgeschlagen (%s)", rec.folder.name, exc_info=True)
@@ -982,11 +1013,16 @@ class Pipeline:
         n_expected = sum(1 for c in classified if c.expected) or len(participants)
         bound = (len(participants) + sc.extra_remote_speakers
                  if sc.limit_to_participants and participants and not lifted else None)
+        leak = self.leak_report(rec, raw_turns)
         report = trackcheck.check(rec.load_asr("mic"), rec.load_asr("remote"), raw_turns, raw_emb,
-                                  rec.load_self_embedding(), rec.load_trackcheck().get("signal"), meta.get("devices"))
+                                  rec.load_self_embedding(), rec.load_trackcheck().get("signal"), meta.get("devices"),
+                                  leak=leak)
         keep = carry_over_assignments(cur_turns, cur_sp, raw_turns)
         keep_apart = {sid: i.name for sid, i in keep.items() if i.source == SOURCE_MANUAL}
-        exclude = set(report.self_suspects) | {sid for sid, i in keep.items() if i.source == SOURCE_SELF_ECHO}
+        # only a cluster that IS your voice by level and timing is left out of the count - a mere suspicion
+        # (same words / similar voice, which an echo of the other side produces just as well) never
+        exclude = {sid for sid in report.self_suspects if report.measured_self(sid)} | {
+            sid for sid, i in keep.items() if i.source == SOURCE_SELF_ECHO}
         # short fragments are not a participant: neither counted for the limit nor merged into a voice
         from callrec.speakers.fragments import minor_ids
 
@@ -1014,6 +1050,49 @@ class Pipeline:
             if new_sid is not None and new_sid not in carried:
                 carried[new_sid] = dataclasses.replace(decided, id=new_sid)
         return res.turns, res.embeddings, raw_model or model_id, carried, info
+
+    def leak_report(self, rec: Recording, turns: list[SpeakerTurn]) -> Any:
+        """Direction of a leak between the tracks per remote speaker (:mod:`callrec.speakers.leakage`).
+
+        Recordings processed before 0.5.2 have no cached envelopes: they are computed once from the audio
+        (if it still exists), and the embedding of your own voice is rebuilt from the parts where only the
+        microphone is active - so "Sprecher neu erkennen" repairs a remote speaker taken for you."""
+        from callrec.speakers import leakage
+
+        env = rec.load_envelopes()
+        if env is None and not self.readonly_signals:
+            env = self._backfill_track_signals(rec)
+        if env is None:
+            return None
+        return leakage.analyse(env[0], env[1], turns)
+
+    def _backfill_track_signals(self, rec: Recording) -> tuple[np.ndarray, np.ndarray] | None:
+        from callrec.speakers import leakage, trackcheck
+        from callrec.speakers.diarize import embed_spans
+
+        fa = find_audio(rec.folder)
+        if fa is None:
+            return None
+        try:
+            mic, msr = self.c.audio_loader(fa.mic, 16000)
+            remote, rsr = self.c.audio_loader(fa.remote, 16000)
+            mic_env, rem_env = trackcheck.envelope(mic, msr), trackcheck.envelope(remote, rsr)
+            del remote
+            rec.save_envelopes(mic_env, rem_env)
+            tc = rec.load_trackcheck()
+            sig = dict(tc.get("signal") or {})
+            if sig.get("self_embedding") != "mic_only" and self.c.embedder_factory is not None:
+                embs, model_id = rec.load_embeddings()
+                spans = leakage.mic_only_spans(trackcheck.speech_spans(rec.load_asr("mic")), rem_env)
+                emb = embed_spans(spans, mic, msr, self.c.embedder_factory(), max_total_s=60.0,
+                                  label="Mikrofonspur") if spans else None
+                rec.save_embeddings(embs, model_id, emb)
+                sig["self_embedding"] = "mic_only"
+                rec.save_trackcheck({**tc, "signal": sig})
+            return mic_env, rem_env
+        except Exception:  # noqa: BLE001 - a diagnostic must never fail the processing
+            log.warning("Hüllkurven der Spuren nicht berechnet (%s)", rec.folder.name, exc_info=True)
+            return None
 
     def classified_participants(self, rec: Recording) -> list[Any]:
         """This recording's participants without you, each with its kind (expected / optional /
@@ -1057,7 +1136,8 @@ class Pipeline:
                 speakers[sid] = info
         meta = rec.load_meta()
         report = trackcheck.check(rec.load_asr("mic"), rec.load_asr("remote"), turns, embeddings,
-                                  rec.load_self_embedding(), rec.load_trackcheck().get("signal"), meta.get("devices"))
+                                  rec.load_self_embedding(), rec.load_trackcheck().get("signal"), meta.get("devices"),
+                                  leak=self.leak_report(rec, turns))
         speech = speech_seconds(turns)
         me_all = self_people(self.cfg, me)
         classified = self.classified_participants(rec)
@@ -1075,6 +1155,9 @@ class Pipeline:
         for sid in ids:
             if sid not in decided and sid not in fragments and sid in report.self_suspects:
                 speakers[sid].self_suspect = True
+                if not report.measured_self(sid):
+                    speakers[sid].note = ("Hinweis: Stimme ähnelt der eigenen Spur – falls das die eigene Stimme ist: "
+                                          "„Das bin ich“")
         learn: list[Any] = []
         outcomes: dict[str, Any] = {}
         if strict:
@@ -1086,6 +1169,8 @@ class Pipeline:
         ident = {
             "rule": IDENTIFY_RULE,
             "scope": sc.match_scope,
+            "policy": sc.ask_policy,  # 0.5.2: when an automatic name is a question
+            "app_version": __import__("callrec").__version__,
             "participants": len(participants),
             "expected": sum(1 for c in classified if c.expected),
             "participant_kinds": [{"expected": c.expected, "excluded": c.excluded, "why": c.why} for c in classified],
@@ -1118,8 +1203,10 @@ class Pipeline:
             blocked = ""
             if sid in fragments:
                 blocked = info.note
-            elif info.self_suspect:
-                blocked = "vermutlich die eigene Stimme (auf der Spur der Gegenseite)"
+            elif report.measured_self(sid):
+                # measured (mic is the source, at your speaking level): your voice on the remote track. A mere
+                # suspicion never blocks - the participant rules still apply to the voice (0.5.2)
+                blocked = "die eigene Stimme (auf der Spur der Gegenseite: Mithören/Sidetone gemessen)"
             elif info.source == SOURCE_SELF_ECHO:
                 blocked = "als eigene Stimme markiert"
             decided = info.name if info.source == SOURCE_MANUAL else ""
@@ -1130,18 +1217,25 @@ class Pipeline:
             params.single = False  # more voices than invited are allowed: one voice proves nothing
         merged = (((meta.get("processing") or {}).get("diarization") or {}).get("bound") or {}).get("merged") or []
         merged_apart = any(len(m) >= 3 and float(m[2]) < SOLE_MIN_MERGE_SIMILARITY for m in merged)
+        from callrec.speakers.calibrate import Calibrator
+        from callrec.speakers.names import is_one_of
+
+        # calibrated scores against the voices of everybody else the installation knows (0.5.2); what this
+        # recording itself taught a profile never counts for it
+        cal = Calibrator([p for p in profiles if not is_one_of(p.person, me_all)], ignore_recording=rec.uid)
         outcomes = identify(voices, cands, others, params, recording=rec.uid, has_participants=bool(participants),
-                            mic_unreliable=report.mic_unreliable, merged_apart=merged_apart)
+                            mic_unreliable=report.mic_unreliable, merged_apart=merged_apart, cal=cal)
         learn: list[Any] = []
         for sid, o in outcomes.items():
             info = speakers[sid]
             if info.source in USER_DECIDED or sid in fragments:
                 continue
+            hint = info.note if info.self_suspect and not report.measured_self(sid) else ""
             if o.name:
                 info.name, info.email, info.profile_id = o.name, o.email, o.profile_id
                 info.score, info.source, info.rule = o.score, SOURCE_AUTO, o.rule
                 info.needs_confirmation = o.confirm
-                info.note = o.why
+                info.note = o.why + (f" – {hint}" if hint else "")
                 if o.suggestion is not None:  # named after the invitation, but the voice sounds like somebody else
                     info.suggested_name, info.suggested_email = o.suggestion[0], o.suggestion[1]
                     info.suggested_score = round(o.suggestion[2], 4)
@@ -1151,7 +1245,10 @@ class Pipeline:
                     learn.append((Person(o.name, o.email), sid, embeddings[sid], speech.get(sid, 0.0), o.learn,
                                   o.profile_id))
             else:
-                info.note = o.why if not info.self_suspect else (info.note or o.why)
+                if report.measured_self(sid):
+                    info.note = info.note or o.why
+                else:
+                    info.note = o.why + (f" – {hint}" if hint and o.why else hint)
                 info.preselect_name, info.preselect_profile_id = o.preselect, o.preselect_profile_id
                 info.preselect_score = o.preselect_score
                 if o.suggestion is not None:
@@ -1168,8 +1265,8 @@ class Pipeline:
         open_ids = [sid for sid in ids if speakers[sid].source not in USER_DECIDED and sid not in fragments]
         not_eligible: dict[str, str] = {}
         for sid in open_ids:
-            if speakers[sid].self_suspect:
-                not_eligible[sid] = "vermutlich die eigene Stimme (auf der Spur der Gegenseite)"
+            if report.measured_self(sid):
+                not_eligible[sid] = "die eigene Stimme (auf der Spur der Gegenseite: Mithören/Sidetone gemessen)"
             elif speech.get(sid, 0.0) < sc.min_match_speech_s:
                 not_eligible[sid] = (f"zu wenig Sprache für eine automatische Erkennung ({speech.get(sid, 0.0):.0f} s, "
                                      f"mindestens {sc.min_match_speech_s:.0f} s)")
@@ -1203,9 +1300,8 @@ class Pipeline:
         return learn
 
     def _step_identify(self, rec: Recording, result: ProcessResult, progress: Callable[..., None]) -> None:
-        import time
 
-        t0 = time.monotonic()
+        t0 = awake_time()
         import json
 
         before = rec.load_speakers()
@@ -1240,12 +1336,15 @@ class Pipeline:
                                                                 if s.source not in USER_DECIDED})
         rec.save_speakers(speakers)
         mark_summary_outdated(rec, before, speakers)
-        ident["timing"] = {"identify_s": round(time.monotonic() - t0, 3)}
+        ident["timing"] = {"identify_s": round(awake_time() - t0, 3)}
         ident["at"] = _now_iso()
         rec.update_meta(["processing", "identification"], ident)
         for w in ident["trackcheck"]["warnings"]:
             result.messages.append(f"Hinweis: {w}")
             log.warning("%s: %s", rec.folder.name, w)
+        for text in ident["trackcheck"].get("info") or []:
+            _notice_once(text)  # a calm fact (e.g. open-ear headset): once, not after every call
+            log.info("%s: %s", rec.folder.name, text)
         result.unassigned_speakers = sum(1 for s in speakers.values() if not s.name and not s.minor)
 
     def preview_identification(self, rec: Recording) -> list[tuple[str, str, str]]:
@@ -1284,6 +1383,20 @@ class Pipeline:
         gap, max_len = tc.split_pause_s, tc.max_paragraph_s
         join_gap = tc.merge_max_gap_s if tc.merge_same_speaker else None
         self._apply_self_name(rec, speakers)
+        # 0.5.2: the other side audible on the microphone - their words on the mic transcript are copies
+        # (they would appear twice, once under your name): kept once, under the remote speaker
+        from callrec.speakers.leakage import echo_source, leaked_mic_words, without_words
+
+        ident0 = ((rec.load_meta().get("processing") or {}).get("identification") or {})
+        source_ok = echo_source(ident0.get("trackcheck"))
+        echo_removed = 0
+        if source_ok is not None:
+            mine = {sid for sid, s in speakers.items() if s.source == SOURCE_SELF_ECHO}
+            drop = leaked_mic_words(mic, remote, turns, lambda sid: sid not in mine and source_ok(sid))
+            if drop:
+                mic = without_words(mic, drop)
+                echo_removed = len(drop)
+        rec.update_meta(["processing", "echo_removed_words"], echo_removed)
         mic_u = assign_single(mic, SELF_SPEAKER_ID, "mic", max_gap=gap, max_len=max_len)
         self_ids = {sid for sid, s in speakers.items() if s.source == SOURCE_SELF_ECHO}
         if turns:
@@ -1359,7 +1472,10 @@ class Pipeline:
             ts_format=tc.timestamp_format, join_gap=join_gap, version_note=f"v{n}{preset}",
             language_note=lang_note, warnings=warnings, self_line=self_track_line(utterances, speakers),
             capture_notes=list((ident.get("trackcheck") or {}).get("warnings") or []),
+            info_notes=[f"Gegenseite war auf dem Mikrofon zu hören – {echo_removed} doppelt erkannte Wörter aus der "
+                        "eigenen Spur entfernt (sie stehen bei der Gegenseite)."] if echo_removed else [],
             missing_notes=missing_notes(meta),
+            auto_notes=auto_name_notes(speakers, {u.speaker for u in utterances}),
         )
         notes = missing_notes(meta)
         if notes:
@@ -1401,13 +1517,12 @@ class Pipeline:
         track holds more than one voice: its existing transcription is then split by voice into a
         separate, clearly labelled file (``transcript.rekonstruiert.md``) - the regular transcript stays
         as it is. With only one voice the remote side is lost, and that is said plainly."""
-        import time
 
         mic_asr = rec.load_asr("mic")
         if mic_asr is None:
             raise FileNotFoundError("Die Mikrofonspur ist noch nicht transkribiert – zuerst verarbeiten.")
         fa = self._audio(rec)
-        t0 = time.monotonic()
+        t0 = awake_time()
         turns: list[SpeakerTurn] = []
         if self.c.speaker_worker is not None:
             from callrec.speakers.threads import effective_threads
@@ -1430,7 +1545,7 @@ class Pipeline:
             per[t.speaker] = per.get(t.speaker, 0.0) + max(0.0, t.end - t.start)
         voices = sorted((spk for spk, secs in per.items() if secs >= RECONSTRUCT_MIN_VOICE_S), key=lambda k: -per[k])
         info: dict[str, Any] = {"voices": len(voices), "speech_s": {k: round(v, 1) for k, v in per.items()},
-                                "at": _now_iso(), "duration_s": round(time.monotonic() - t0, 1)}
+                                "at": _now_iso(), "duration_s": round(awake_time() - t0, 1)}
         path = rec.folder / RECONSTRUCTED_FILE
         if len(voices) < 2:
             info.update(status="lost", text=(

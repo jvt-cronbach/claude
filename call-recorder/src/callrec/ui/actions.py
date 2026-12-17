@@ -126,6 +126,7 @@ class AppActions:
             shutting_down=lambda: bool(getattr(self.queue, "_shutting_down", False)),
             auto_handoff_allowed=lambda: (self.cfg.processing.after_recording == "full"
                                           and self.cfg.processing.handoff_without_asking),
+            ask_policy=lambda: self.cfg.speakers.ask_policy,
         )
         if hasattr(self.queue, "add_listener"):
             self.queue.add_listener(self.chain.on_queue_event)
@@ -601,6 +602,71 @@ class AppActions:
         self._changed(None)
         return text
 
+    # -- 0.5.2: why were questions asked? / recordings of the stale-calendar days -----------------------
+    def speaker_report(self, include_names: bool = False, last: int = 50) -> tuple[list[str], str]:
+        """Aggregate analysis of the last recordings (reads only) + the anonymised export file."""
+        from callrec.speakers import report
+
+        data = report.build(self.cfg.recordings_path(), self.profiles, self.cfg, last=last,
+                            include_names=include_names, pipeline=build_pipeline(self.cfg, self.profiles))
+        out = report.export(data, report.default_path())
+        return report.text_lines(data), str(out)
+
+    def show_speaker_report(self) -> str:
+        names = self.dialogs.ask_yes_no(
+            "Auswertung der Sprechererkennung",
+            "Ausgewertet werden die letzten 50 Aufnahmen: wie oft automatisch benannt, nachgefragt oder offen "
+            "gelassen wurde, und warum. Die Datei enthält nur Zahlen und Regelergebnisse – keinen Ton, keinen Text, "
+            "keine Stimmmerkmale, keine Titel.\n\nNamen der Personen einschließen?\nNein = „Person 1“, „Person 2“ …")
+        lines, path = self.speaker_report(include_names=names)
+        self.dialogs.show_text("Warum wurde nachgefragt?", "\n".join(lines) + f"\n\nGespeichert: {path}")
+        return path
+
+    def rebind_plan(self, days: int | None = None) -> Any:
+        """Recordings of the last ``days`` (default: as long as speaker data is kept) whose calendar event is from
+        another day, with the event that really overlaps them - a preview, nothing changes."""
+        from datetime import date, timedelta
+
+        from callrec.speakers import rebind
+
+        calendar = self.controller.calendar
+        if calendar.source is None:
+            return None
+        end = date.today()
+        start = end - timedelta(days=days if days is not None else max(self.cfg.retention.max_age_days, 30))
+        return rebind.plan(list_recordings(self.cfg.recordings_path()), calendar, start, end)
+
+    def rebind_apply(self, rp: Any) -> list[str]:
+        from callrec.review import archive_speakers
+        from callrec.speakers import rebind
+
+        def rerun(rec: Recording) -> None:
+            archive_speakers(rec)
+            self.controller.process(rec, frozenset({"identify", "render"}))
+
+        out = rebind.apply(self.profiles, rp, rerun)
+        self._changed(None)
+        return out
+
+    def rebind_events(self, ask: bool = True) -> list[str]:
+        """ "Termine neu zuordnen und Sprecher neu erkennen": preview, backup, apply."""
+        rp = self.rebind_plan()
+        if rp is None:
+            self.ui.notify("Termine neu zuordnen", "Kein Microsoft-Kalender verbunden – erst unter „Einrichtung“ "
+                           "anmelden.")
+            return []
+        if not rp.changes:
+            self.dialogs.show_text("Termine neu zuordnen", "\n".join(rp.lines() + ["Keine Änderung nötig."]))
+            return []
+        if ask and not self.dialogs.ask_yes_no("Termine neu zuordnen", "\n".join(rp.lines()) + (
+                "\n\nDiese Aufnahmen bekommen den Termin, der zur Aufnahmezeit wirklich stattfand (Teilnehmende und "
+                "ggf. Titel), und die Sprecher werden neu erkannt. Eigene Zuordnungen bleiben. Vorher werden "
+                "Stimmprofile und Sprecherdaten gesichert.\n\nÜbernehmen?")):
+            return []
+        done = self.rebind_apply(rp)
+        self.dialogs.show_text("Termine neu zugeordnet", "\n".join(done))
+        return done
+
     def schedule_profile_repair(self, delay_ms: int = 25000) -> None:
         self._after(delay_ms, self.offer_profile_repair)
 
@@ -910,7 +976,8 @@ class AppActions:
                                      rebuild=lambda pid: rebuild_profile(self.profiles, pid, self.cfg.recordings_path()),
                                      recordings_root=self.cfg.recordings_path(),
                                      reidentify=lambda: self.reidentify_all(), repair=self.repair_profiles,
-                                     restore=lambda: self.restore_speaker_backup())
+                                     restore=lambda: self.restore_speaker_backup(),
+                                     report=self.show_speaker_report, rebind=self.rebind_events)
 
     # -- files --------------------------------------------------------
     def _open(self, path: Any) -> bool:

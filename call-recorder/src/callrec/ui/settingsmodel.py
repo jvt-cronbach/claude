@@ -25,6 +25,7 @@ from callrec.config import (
     config_from_dict,
     config_to_dict,
 )
+from callrec.speakers.identify import ASK_POLICY_HELP, POLICY_TEXT
 
 WHISPER_MODELS = ["auto", "large-v3", "large-v3-turbo", "medium", "small", "base"]
 # What each model costs on a CPU, relative to large-v3-turbo (int8): the encoder dominates there
@@ -215,6 +216,8 @@ PAGES: tuple[Page, ...] = (
         Field("transcription", "repetition_warn_min_repeats", "Warnung ab Wiederholungen in Folge (0 = aus)", adv=True),
     )),
     Page("speakers", "Sprecher", "", (
+        Field("speakers", "ask_policy", "Automatische Namen nachfragen", ASK_POLICY_HELP, "radio",
+              tuple(POLICY_TEXT.items())),
         Field("speakers", "match_scope", "Automatisch zuordnen", "Nicht per Preset einstellbar.", "radio",
               _c(("participants", "Nur Teilnehmende des Termins (empfohlen)"),
                  ("all_profiles", "Alle gespeicherten Stimmprofile – auch nicht Eingeladene"))),

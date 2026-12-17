@@ -219,6 +219,29 @@ class Recording:
             embs = {k[4:]: np.asarray(data[k]) for k in data.files if k.startswith("spk_")}
         return embs, model_id
 
+    @property
+    def envelopes_path(self) -> Path:
+        return self.data_dir / "envelopes.npz"
+
+    def save_envelopes(self, mic: np.ndarray, remote: np.ndarray) -> None:
+        """20 ms loudness envelopes of both tracks (dB, float16) - the direction of a leak between them."""
+        from callrec.speakers.leakage import to_db
+
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.envelopes_path.with_name("envelopes.tmp.npz")
+        np.savez(tmp, mic=to_db(mic).astype(np.float16), remote=to_db(remote).astype(np.float16))
+        tmp.replace(self.envelopes_path)
+
+    def load_envelopes(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """(mic, remote) as linear RMS per 20 ms frame, or None (recorded before 0.5.2 / deleted)."""
+        if not self.envelopes_path.exists():
+            return None
+        try:
+            with np.load(self.envelopes_path, allow_pickle=False) as data:
+                return (10 ** (data["mic"].astype(np.float32) / 20), 10 ** (data["remote"].astype(np.float32) / 20))
+        except (OSError, ValueError, KeyError):
+            return None
+
     def load_self_embedding(self) -> np.ndarray | None:
         if not self.embeddings_path.exists():
             return None

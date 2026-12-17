@@ -244,6 +244,10 @@ def test_settings_dialog_all_tabs_and_llm(root, tmp_path: Path):
     dlg.vars[("transcription", "vad_threshold")].set("0,35")  # German decimal comma accepted
     dlg.vars[("transcript", "timestamp_format")].set("mm:ss")
     dlg.vars[("handoff", "folder")].set(str(tmp_path))
+    # 0.5.2: the confirmation policy in plain words (read-only choice), stored as its key
+    assert dlg.vars[("speakers", "ask_policy")].get() == "Nachfragen nur bei Widerspruch (Standard)"
+    assert "Nie nachfragen" in dlg.widgets[("speakers", "ask_policy")].cget("values")
+    dlg.vars[("speakers", "ask_policy")].set("Nachfragen bei Unsicherheit")
     dlg.refresh_models()
     dlg.model_var.set("gemma3:4b")
     dlg.pull_model()
@@ -264,6 +268,7 @@ def test_settings_dialog_all_tabs_and_llm(root, tmp_path: Path):
     assert c.transcription.beam_size == 7 and c.transcription.vad_threshold == 0.35
     assert c.transcript.timestamp_format == "mm:ss" and c.summary.model == "gemma3:4b"
     assert c.handoff.folder == str(tmp_path) and c.general.preset == ""
+    assert c.speakers.ask_policy == "uncertain"
     assert pulled == ["gemma3:4b"]
     assert c.transcription.language_candidates == ["de", "en", "fr"] and c.transcription.language == "auto"
 

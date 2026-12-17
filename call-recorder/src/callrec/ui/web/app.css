@@ -124,6 +124,7 @@ a { color: var(--accent-text); }
 .caption { font-size: var(--fs-caption); line-height: var(--lh-caption); }
 .strong { font-weight: 600; }
 .nowrap { white-space: nowrap; }
+.pre-line { white-space: pre-line; }
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 :focus { outline: none; }
 [data-focus]:focus, [data-focus]:focus-visible { outline: none; box-shadow: none; }

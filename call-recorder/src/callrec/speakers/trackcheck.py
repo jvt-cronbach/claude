@@ -64,6 +64,13 @@ SELF_MIN_WORDS = 8
 SELF_EMBEDDING_SIM = 0.65
 
 MIC_SETTINGS = ("Einstellungen → Allgemein → Mikrofon bzw. Windows-Einstellungen → System → Sound → Eingabe")
+# the normal condition with an open-ear (bone-conduction) Bluetooth headset: the other side is audible on the
+# microphone, much quieter than your own voice and a little later - nothing is wrong, the copies are removed
+HEADSET_LEAK_INFO = (
+    "Die Gegenseite ist leise auf dem eigenen Mikrofon zu hören – typisch für offene Headsets (z. B. "
+    "Knochenschall-Kopfhörer). Das ist kein Fehler: doppelt erkannte Wörter werden aus der eigenen Spur entfernt, die "
+    "Stimme der Gegenseite wird nie für die eigene gehalten.")
+HEADSET_LEAK_MIN_OWN_S = 20.0  # you spoke on your own for at least this long (the mic is yours, not a copy)
 LISTEN_SETTINGS = ("Windows-Systemsteuerung → Sound → Aufnahme → Mikrofon → Eigenschaften → Abhören: "
                    "„Dieses Gerät als Wiedergabequelle verwenden“ ausschalten; ggf. Mithörton (Sidetone) in der "
                    "Headset-Software ausschalten")
@@ -72,14 +79,25 @@ LISTEN_SETTINGS = ("Windows-Systemsteuerung → Sound → Aufnahme → Mikrofon 
 @dataclass
 class TrackReport:
     warnings: list[str] = field(default_factory=list)
-    self_suspects: dict[str, dict[str, float]] = field(default_factory=dict)  # speaker -> metrics
+    self_suspects: dict[str, dict[str, Any]] = field(default_factory=dict)  # speaker -> metrics
     metrics: dict[str, Any] = field(default_factory=dict)
     mic_unreliable: bool = False  # mic track is not (only) the user's voice
     remote_missing: str = ""  # 0.4.3: the remote track is (essentially) silent although a conversation ran
+    # 0.5.2: the other side is audible on the microphone (echo direction, see callrec.speakers.leakage):
+    # their words on the mic transcript are copies and are removed when the transcript is rendered
+    mic_echo: bool = False
+    leak: dict[str, Any] = field(default_factory=dict)  # LeakReport.to_dict() ({} = direction unknown)
+    # 0.5.2: calm facts, not alarms (shown once, not in every transcript header) - e.g. an open-ear headset
+    info: list[str] = field(default_factory=list)
+
+    def measured_self(self, sid: str) -> bool:
+        """The cluster is your own voice by level and timing (sidetone) - not a mere suspicion."""
+        return str((self.self_suspects.get(sid) or {}).get("strength", "")) == "measured"
 
     def to_dict(self) -> dict[str, Any]:
         return {"warnings": self.warnings, "self_suspects": self.self_suspects, "metrics": self.metrics,
-                "mic_unreliable": self.mic_unreliable, "remote_missing": self.remote_missing}
+                "mic_unreliable": self.mic_unreliable, "remote_missing": self.remote_missing,
+                "mic_echo": self.mic_echo, "leak": self.leak, "info": self.info}
 
 
 def speech_spans(asr: AsrResult | None) -> list[tuple[float, float]]:
@@ -200,9 +218,19 @@ def check(
     self_embedding: np.ndarray | None,
     signal: dict[str, Any] | None = None,
     devices: dict[str, Any] | None = None,
+    leak: Any = None,
 ) -> TrackReport:
-    """``signal``: cached envelope metrics ({"envelope_corr", "lag_s"}) from the diarization step."""
+    """``signal``: cached envelope metrics ({"envelope_corr", "lag_s"}) from the diarization step.
+    ``leak``: :class:`callrec.speakers.leakage.LeakReport` for these turns (None = direction unknown).
+
+    0.5.2: a remote cluster counts as your voice ("measured") only when level and timing say the
+    microphone is the source (sidetone). Same words / a similar voice alone - which an echo of the other
+    side into the microphone produces just as well - is at most a hint ("hint") and never blocks naming."""
+    from callrec.speakers.leakage import KIND_ECHO, KIND_NONE, KIND_SELF
+
     rep = TrackReport()
+    if leak is not None:
+        rep.leak = leak.to_dict()
     mic_spans, remote_spans = speech_spans(mic_asr), speech_spans(remote_asr)
     mic_s, remote_s = total(mic_spans), total(remote_spans)
     mic_tok, remote_tok = _tokens(mic_asr), _tokens(remote_asr)
@@ -246,7 +274,14 @@ def check(
             f"Mikrofon prüfen: {MIC_SETTINGS}.{device_hint}")
         rep.mic_unreliable = mic_s < 1.0
     echo = (remote_words >= MIN_WORDS and remote_dup >= ECHO_WORD_FRACTION) or env_corr >= ECHO_ENVELOPE_CORR
-    if echo:
+    # 0.5.2: measured direction - the other side reaches the mic only as a quiet, later copy while you also speak
+    # on your own: an open headset, not a broken microphone (no alarm, the mic stays reliable)
+    headset_leak = bool(leak is not None and leak.echo_into_mic and leak.own_s >= HEADSET_LEAK_MIN_OWN_S and all(
+        x.mic_rel_db is not None and x.mic_rel_db <= -9.0 for x in leak.speakers.values() if x.kind == "echo"))
+    if headset_leak:
+        rep.mic_echo = True
+        rep.info.append(HEADSET_LEAK_INFO)
+    elif echo:
         rep.mic_unreliable = rep.mic_unreliable or mic_dup >= ECHO_WORD_FRACTION or env_corr >= ECHO_ENVELOPE_CORR
         what = ("im Wesentlichen ein Echo/eine Kopie der Gegenseite" if rep.mic_unreliable
                 else "enthält fast alles, was die Gegenseite sagt (Echo)")
@@ -255,30 +290,57 @@ def check(
             f"Lautstärkeverlauf-Korrelation {env_corr:.2f}). Wahrscheinliche Ursachen: Lautsprecher statt Headset, "
             f"Bluetooth-Freisprechprofil oder „Abhören“ der Wiedergabe. Mikrofon prüfen: {MIC_SETTINGS}; "
             f"{LISTEN_SETTINGS}.{device_hint}")
+        rep.mic_echo = True
         return rep
+    echo_into_mic = bool(leak is not None and leak.echo_into_mic)
+
+    def judge(spk: str, frac: float, n: int, sim: float) -> None:
+        kind = leak.kind(spk) if leak is not None else ""
+        if kind in (KIND_ECHO, KIND_NONE):
+            return  # the other side on the mic, or the mic does not follow this voice at all: not you
+        words_ev = n >= SELF_MIN_WORDS and frac >= SELF_WORD_FRACTION and not echo_into_mic
+        voice_ev = sim >= SELF_EMBEDDING_SIM and not rep.mic_unreliable
+        if kind == KIND_SELF:
+            strength = "measured"
+        elif words_ev or voice_ev:
+            strength = "hint"
+        else:
+            return
+        rep.self_suspects[spk] = {"words_also_on_mic": round(frac, 3), "words": n, "similarity_to_mic": round(sim, 3),
+                                  "strength": strength, "direction": kind or "unbekannt"}
+
     for spk, (frac, n) in frac_by_spk.items():
         if spk == "?" or not turns:
             continue
         sim = _cos(np.asarray(embeddings[spk]).reshape(-1), np.asarray(self_embedding).reshape(-1)) \
             if self_embedding is not None and spk in embeddings else 0.0
-        if (n >= SELF_MIN_WORDS and frac >= SELF_WORD_FRACTION) or (sim >= SELF_EMBEDDING_SIM and not rep.mic_unreliable):
-            rep.self_suspects[spk] = {"words_also_on_mic": round(frac, 3), "words": n, "similarity_to_mic": round(sim, 3)}
+        judge(spk, frac, n, sim)
     for spk in dict.fromkeys(t.speaker for t in turns):  # speakers without any word: embedding only
-        if spk in rep.self_suspects or spk in frac_by_spk or self_embedding is None or spk not in embeddings:
+        if spk in rep.self_suspects or spk in frac_by_spk or spk not in embeddings:
             continue
-        sim = _cos(np.asarray(embeddings[spk]).reshape(-1), np.asarray(self_embedding).reshape(-1))
-        if sim >= SELF_EMBEDDING_SIM and not rep.mic_unreliable:
-            rep.self_suspects[spk] = {"words_also_on_mic": 0.0, "words": 0, "similarity_to_mic": round(sim, 3)}
+        sim = _cos(np.asarray(embeddings[spk]).reshape(-1), np.asarray(self_embedding).reshape(-1)) \
+            if self_embedding is not None else 0.0
+        judge(spk, 0.0, 0, sim)
     rest = [w for spk, words in by_spk.items() if spk not in rep.self_suspects for w in words]
-    leak, leak_n = duplicate_fraction(rest, mic_idx)
-    if leak_n >= MIN_WORDS and leak >= LEAK_WORD_FRACTION:
+    leak_frac, leak_n = duplicate_fraction(rest, mic_idx)
+    rep.mic_echo = rep.mic_echo or echo_into_mic or (leak_n >= MIN_WORDS and leak_frac >= LEAK_WORD_FRACTION)
+    if rep.mic_echo and not headset_leak:
         rep.warnings.append(
-            f"Ein Teil der Gegenseite ist auch auf der Mikrofonspur ({leak:.0%} ihrer Wörter) – Übersprechen des Headsets "
-            f"oder Lautsprecher. Solche Stellen können im Transkript doppelt (auch unter dem eigenen Namen) erscheinen. "
-            f"Abhilfe: Headset verwenden, Lautstärke senken; {MIC_SETTINGS}.{device_hint}")
-    if rep.self_suspects:
+            "Die Gegenseite war auch auf dem Mikrofon zu hören"
+            + (f" ({leak_frac:.0%} ihrer Wörter)" if leak_n >= MIN_WORDS else "")
+            + " – Lautsprecher, Freisprechen oder ein offenes Headset (z. B. Knochenschall). Die doppelt erkannten "
+            "Wörter werden im Transkript nur einmal, bei der Gegenseite, geführt. Abhilfe: geschlossenes Headset "
+            f"verwenden, Lautstärke senken; {MIC_SETTINGS}.{device_hint}")
+    measured = [s for s in sorted(rep.self_suspects) if rep.measured_self(s)]
+    if measured:
         rep.warnings.append(
-            "Die eigene Stimme ist vermutlich auch auf der Spur der Gegenseite (Mithören/Sidetone) und wurde dort als "
-            f"Sprecher erkannt ({', '.join(_label(s) for s in sorted(rep.self_suspects))}). Im Dialog „Sprecher zuordnen“ "
-            f"mit „Das bin ich“ markieren; abstellen: {LISTEN_SETTINGS}.")
+            "Die eigene Stimme ist auch auf der Spur der Gegenseite (Mithören/Sidetone, nach Lautstärke und zeitlicher "
+            f"Abfolge gemessen) und wurde dort als Sprecher erkannt ({', '.join(_label(s) for s in measured)}). "
+            f"Abstellen: {LISTEN_SETTINGS}.")
+    elif rep.self_suspects and leak is None:
+        rep.warnings.append(
+            "Die eigene Stimme ist möglicherweise auch auf der Spur der Gegenseite (Mithören/Sidetone) "
+            f"({', '.join(_label(s) for s in sorted(rep.self_suspects))}) – die Richtung ließ sich nicht messen; die "
+            "Stimme wird trotzdem normal zugeordnet. Ist es die eigene: im Dialog „Sprecher zuordnen“ „Das bin ich“ "
+            f"wählen; abstellen: {LISTEN_SETTINGS}.")
     return rep

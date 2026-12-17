@@ -34,14 +34,17 @@ MAX_CENTROID_WEIGHT = 20  # weight cap of the legacy centroid (profiles of earli
 MAX_CONTRIBUTIONS = 40  # older contributions are folded into the legacy centroid (origin then lost)
 # weight of one contribution in the centroid: an automatic match counts half of a user decision
 # "sole": the only remote participant of a call whose speaker count is bounded by the invitation
-SOURCE_WEIGHT = {"manual": 1.0, "confirmed": 1.0, "sole": 0.75, "auto": 0.5}
+# 0.5.2: unconfirmed samples count less (more names are given without asking): "sole" 0.75 -> 0.5, "auto" 0.5 -> 0.35;
+# a sample that later agrees with the person's other recordings counts as confirmed for the maturity
+# (callrec.speakers.calibrate.corroborated_auto)
+SOURCE_WEIGHT = {"manual": 1.0, "confirmed": 1.0, "sole": 0.5, "auto": 0.35}
 USER_SOURCES = ("manual", "confirmed")
 CREATING_SOURCES = (*USER_SOURCES, "sole")  # may create a new profile
 AUTO_SOURCES = ("auto", "sole")  # learned without a decision of yours: replaced by every re-run
 MODES = ("", "never", "always")  # per person: normal | never named automatically | also when not invited
 MAX_HISTORY = 300  # outcome entries per profile ("how was this person recognised in which recording")
 # what an outcome entry says (profile manager: "automatisch erkannt" vs "selbst zugeordnet")
-AUTO_HOW = ("single", "profile", "elimination", "always")
+AUTO_HOW = ("single", "profile", "elimination", "always", "known")
 USER_HOW = ("manual", "confirmed", "corrected")
 
 
@@ -353,11 +356,14 @@ class ProfileStore:
             return [(p, c) for p in self._load().values() for c in p.contributions if c.recording == recording]
 
     # -- mutation ----------------------------------------------------------
-    def _drop(self, recording: str, speaker: str | None, sources: tuple[str, ...] | None = None) -> list[str]:
+    def _drop(self, recording: str, speaker: str | None, sources: tuple[str, ...] | None = None,
+              profile_id: str = "") -> list[str]:
         """Remove contributions of ``recording`` (and ``speaker``); empty profiles are deleted."""
         changed: list[str] = []
         profiles = self._load()
         for p in list(profiles.values()):
+            if profile_id and p.id != profile_id:
+                continue
             keep = [c for c in p.contributions
                     if not (c.recording == recording and (speaker is None or c.speaker == speaker)
                             and (sources is None or c.source in sources))]
@@ -504,10 +510,12 @@ class ProfileStore:
         """A user-made assignment without a known origin (CLI/tests)."""
         return self.learn(name, email, embedding, model_id, recording="", speaker=uuid.uuid4().hex[:8], source="manual")
 
-    def forget(self, recording: str, speaker: str | None = None, sources: tuple[str, ...] | None = None) -> list[str]:
-        """Undo what ``recording`` (one ``speaker`` or all) taught the profiles. Returns profile names."""
+    def forget(self, recording: str, speaker: str | None = None, sources: tuple[str, ...] | None = None,
+               profile_id: str = "") -> list[str]:
+        """Undo what ``recording`` (one ``speaker`` or all; one profile or all) taught the profiles. Returns
+        profile names."""
         with self._lock:
-            changed = self._drop(recording, speaker, sources)
+            changed = self._drop(recording, speaker, sources, profile_id)
             if changed:
                 self._save()
             return changed

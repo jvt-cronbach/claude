@@ -134,11 +134,70 @@ def _cloud_consent_ok(cfg, rec, confirm: bool) -> bool:  # type: ignore[no-untyp
     return True
 
 
+def cmd_speakers_report(args: argparse.Namespace) -> int:
+    """0.5.2: why were questions still asked? Aggregate over the last N recordings, anonymised export."""
+    from callrec.factory import build_pipeline, profile_store
+    from callrec.speakers import report
+
+    cfg = load_config()
+    store = profile_store()
+    data = report.build(cfg.recordings_path(), store, cfg, last=int(args.last), include_names=bool(args.names),
+                        pipeline=build_pipeline(cfg, store))
+    for line in report.text_lines(data):
+        print(line)
+    out = report.export(data, Path(args.out) if args.out else report.default_path())
+    print(f"\nAnonymisierte Auswertung gespeichert (ohne Ton, Text, Stimmmerkmale"
+          f"{'' if args.names else ', Namen als „Person n“'}): {out}")
+    return 0
+
+
+def cmd_speakers_rebind(args: argparse.Namespace) -> int:
+    """0.5.2: recordings of the stale-calendar days: the right event, then the speaker recognition again."""
+    from datetime import date
+
+    from callrec.factory import build_calendar_service, build_pipeline, profile_store
+    from callrec.recording import list_recordings
+    from callrec.review import archive_speakers
+    from callrec.speakers import rebind
+
+    cfg = load_config()
+    try:
+        start = date.fromisoformat(args.date_from)
+        end = date.fromisoformat(args.date_to or args.date_from)
+    except (TypeError, ValueError):
+        print("Zeitraum angeben: --from JJJJ-MM-TT [--to JJJJ-MM-TT]")
+        return 2
+    cal = build_calendar_service(cfg)
+    if cal.source is None:
+        print("Kein Microsoft-Kalender verbunden – erst „callrec login“.")
+        return 1
+    rp = rebind.plan(list_recordings(cfg.recordings_path()), cal, start, end)
+    for line in rp.lines():
+        print(line)
+    if not args.apply:
+        print("\nNur Vorschau. Übernehmen mit --apply (vorher wird eine Sicherung angelegt).")
+        return 0
+    store = profile_store()
+    pipeline = build_pipeline(cfg, store)
+
+    def rerun(rec: Any) -> None:
+        archive_speakers(rec)
+        pipeline.run(rec, {"identify", "render"})
+
+    for line in rebind.apply(store, rp, rerun):
+        print(line)
+    return 0
+
+
 def cmd_speakers(args: argparse.Namespace) -> int:
     from callrec.factory import profile_store
     from callrec.review import name_choices, self_overview, speaker_overview
     from callrec.transcript import fmt_ts
 
+    if args.folder == "report":
+        return cmd_speakers_report(args)
+    if args.folder == "rebind":
+        return cmd_speakers_rebind(args)
     cfg = load_config()
     rec = _recording(args.folder)
     me = self_overview(rec)
@@ -1360,9 +1419,16 @@ def build_parser() -> argparse.ArgumentParser:
         if name != "retranscribe":
             sp.set_defaults(language=None, profile=None, engine=None)
 
-    s = sub.add_parser("speakers", help="Sprecher einer Aufnahme anzeigen")
-    s.add_argument("folder")
+    s = sub.add_parser("speakers", help="Sprecher einer Aufnahme anzeigen; „report“: Auswertung, warum nachgefragt "
+                                        "wurde; „rebind“: Termine eines Zeitraums neu zuordnen")
+    s.add_argument("folder", help="Aufnahmeordner, oder report / rebind")
     s.add_argument("--explain", action="store_true", help="je Stimme: Kandidaten, Werte, entscheidende Regel")
+    s.add_argument("--last", default=50, type=int, help="report: so viele letzte Aufnahmen (0 = alle)")
+    s.add_argument("--names", action="store_true", help="report: Namen einschließen (sonst Person 1, Person 2 ...)")
+    s.add_argument("--out", help="report: Zieldatei (Standard: %%LOCALAPPDATA%%\\CallRecorder\\diagnostics)")
+    s.add_argument("--from", dest="date_from", help="rebind: erster Tag (JJJJ-MM-TT)")
+    s.add_argument("--to", dest="date_to", help="rebind: letzter Tag (JJJJ-MM-TT)")
+    s.add_argument("--apply", action="store_true", help="rebind: übernehmen (sonst nur Vorschau)")
     s.set_defaults(func=cmd_speakers)
 
     ri = sub.add_parser("reidentify", help="Sprecher neu erkennen (aktuelle Regeln; eigene Zuordnungen bleiben)")

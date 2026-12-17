@@ -142,8 +142,32 @@ def has_unfinished_parts(folder: Path) -> bool:
     return (d / MIC_PART).exists() or (d / REMOTE_PART).exists()
 
 
-def finalize_recording(folder: Path, fmt: str = "flac", write_mix: bool = True, keep_wav: bool = False) -> FinalizedAudio:
-    """Repair (after a crash), convert and verify both tracks; optionally mix."""
+def truncate_wav(path: Path, seconds: float) -> bool:
+    """Cut a WAV part to its first ``seconds`` (0.5.2: the end of a recording interrupted by a suspend -
+    the recorder filled the time asleep with silence). False if it is not longer than that."""
+    info = sf.info(str(path))
+    keep = int(round(max(0.0, seconds) * info.samplerate))
+    if info.frames <= keep:
+        return False
+    tmp = path.with_name(path.name + ".cut")
+    with sf.SoundFile(str(path)) as src, sf.SoundFile(str(tmp), "w", info.samplerate, info.channels,
+                                                       subtype=info.subtype, format=info.format) as dst:
+        left = keep
+        while left > 0:
+            block = src.read(min(left, 1 << 18), dtype="float32" if info.subtype == "FLOAT" else "int32",
+                             always_2d=True)
+            if not len(block):
+                break
+            dst.write(block)
+            left -= len(block)
+    tmp.replace(path)
+    return True
+
+
+def finalize_recording(folder: Path, fmt: str = "flac", write_mix: bool = True, keep_wav: bool = False,
+                       max_duration_s: float | None = None) -> FinalizedAudio:
+    """Repair (after a crash), cut (``max_duration_s``: the recording ended earlier than the parts, e.g.
+    at a suspend of the PC), convert and verify both tracks; optionally mix."""
     d = folder / "audio"
     out = audio_paths(folder, fmt)
     parts = {"mic": d / MIC_PART, "remote": d / REMOTE_PART}
@@ -155,6 +179,8 @@ def finalize_recording(folder: Path, fmt: str = "flac", write_mix: bool = True, 
             raise FileNotFoundError(f"Audiospur fehlt: {part}")
         if repair_wav(part):
             log.warning("WAV-Kopf von %s repariert (Absturz während der Aufnahme?)", part.name)
+        if max_duration_s is not None and truncate_wav(part, max_duration_s):
+            log.info("%s auf %.0f s gekürzt (Ende der Aufnahme)", part.name, max_duration_s)
         convert(part, target, fmt)
         info_in = sf.info(str(part))
         info_out = sf.info(str(target))

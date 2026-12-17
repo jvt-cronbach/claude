@@ -63,7 +63,7 @@ def plan_fragments(turns: list[SpeakerTurn], speakers: dict[str, SpeakerInfo], e
     if not minors:
         return FragmentPlan(list(turns), {})
     targets = [sid for sid, s in speakers.items()
-               if sid != SELF_SPEAKER_ID and sid not in minors and not s.minor and not s.self_suspect
+               if sid != SELF_SPEAKER_ID and sid not in minors and not s.minor and not (s.self_suspect and not s.name)
                and s.source != SOURCE_SELF_ECHO and any(t.speaker == sid for t in turns)]
     speech = speech_seconds(turns)
     out: list[SpeakerTurn] = []

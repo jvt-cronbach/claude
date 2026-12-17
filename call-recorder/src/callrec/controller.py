@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from callrec.audio.capture import CaptureBackend, DualTrackRecorder
@@ -23,6 +23,37 @@ from callrec.pipeline import ALL_STEPS, STEP_PRESETS, ProcessResult, is_cancella
 from callrec.recording import Recording, new_meta
 
 log = logging.getLogger(__name__)
+
+# 0.5.2: a recording interrupted by a suspend of the PC ends at the suspend point (meta.json
+# recording.stop.reason "sleep", recording.cut_at_s); the audio after it (hours of inserted silence
+# up to the wake-up) is cut off when the recording is finalized.
+SLEEP = "sleep"
+SLEEP_STOP_S = 30.0  # slept at least this long during the recording (short hiccups are no suspend)
+SLEEP_TICK_SLACK_S = 5.0
+SLEEP_TRAILING_GAP_S = 30.0  # a stream that stopped this shortly before the suspend is part of it, not a gap
+SLEEP_DETAIL = "Aufnahme endet beim Beginn des Ruhezustands; das Aufgenommene bis dahin ist gespeichert."
+EXTRA_REASON_TEXT = {SLEEP: "der PC ist in den Ruhezustand gegangen"}
+
+
+def clip_route(route: dict[str, Any], cut_s: float | None) -> dict[str, Any]:
+    """meta.json ``recording.route`` without the "missing" parts after the end of the recording (and
+    without a gap that only began in the last seconds before it: the devices going quiet at the suspend)."""
+    if cut_s is None or not route or not route.get("missing"):
+        return route
+    missing: dict[str, list[dict[str, Any]]] = {}
+    for track, gaps in (route.get("missing") or {}).items():
+        kept = []
+        for g in gaps or []:
+            try:
+                a, b = float(g["from_s"]), float(g["to_s"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if a >= cut_s - 0.5 or (b >= cut_s - 0.5 and cut_s - a <= SLEEP_TRAILING_GAP_S):
+                continue  # after the end, or the devices going quiet while the PC went to sleep
+            kept.append({**g, "to_s": round(min(b, cut_s), 1)})
+        if kept:
+            missing[track] = kept
+    return {**route, "missing": missing}
 
 
 @dataclass
@@ -50,6 +81,10 @@ class UiPort(Protocol):
 
 
 class Controller:
+    # class-level defaults (0.5.2 suspend detection; also for objects built without __init__ in tests)
+    _sleep: dict[str, Any] | None = None
+    sleep_reader: Callable[[], float] | None = None
+
     def __init__(
         self,
         cfg: Config,
@@ -90,6 +125,10 @@ class Controller:
         self.route_preview: Callable[[], Any] | None = None
         # what happens with a stopped recording (the app asks first; default: process right away)
         self.after_stop: Callable[[Recording, str], None] | None = None
+        # 0.5.2: seconds the PC has slept so far (cumulative; Windows: GetTickCount64 minus the unbiased
+        # interrupt time). A recording interrupted by a suspend ends at the suspend point (see _sleep_cut).
+        self.sleep_reader: Callable[[], float] | None = None
+        self._sleep: dict[str, Any] | None = None
 
     @property
     def is_recording(self) -> bool:
@@ -254,6 +293,7 @@ class Controller:
             self._session += 1
             self.recorder, self.backend, self.current = recorder, backend, rec
             self._event_end = decision.event.end if decision.event is not None else None
+            self._sleep = {"base": self._slept_total(), "started": started, "last_tick_s": 0.0}
         self._notified = set()
         self.ui.set_recording_state(True, decision.title)
         from callrec.speakers.threads import set_recording_active
@@ -390,14 +430,22 @@ class Controller:
         ``reason``: manual | call_ended | silence | max_duration | app_quit (stored in meta.json).
         ``session``: only stop if this recording is still the running one - an automatic stop that
         was decided for a recording the user stopped meanwhile does nothing (returns None)."""
-        from callrec.autostop import REASON_TEXT
+        from callrec.autostop import REASON_TEXT as AUTO_REASON_TEXT
 
+        REASON_TEXT = {**AUTO_REASON_TEXT, **EXTRA_REASON_TEXT}
         with self._lock:
             recorder, rec, backend = self.recorder, self.current, self.backend
             if recorder is None or rec is None:
                 return None
             if session is not None and session != self._session:
                 return None
+            cut = self._sleep_cut()
+            self._sleep = None
+            if cut is not None and reason != SLEEP:
+                # e.g. the maximum duration fired right after waking up: the recording really ended at the suspend
+                detail = (f"{SLEEP_DETAIL} (bemerkt beim Aufwachen: {REASON_TEXT.get(reason, reason)})"
+                          + (f" {detail}" if detail else ""))
+                reason, by = SLEEP, "automatic"
             stopped_session = self._session
             devices_now = {"mic": recorder.mic.to_dict(), "loopback": recorder.loopback.to_dict()}
             self._stopping += 1
@@ -438,24 +486,40 @@ class Controller:
         stop_entry = {"reason": reason, "reason_text": REASON_TEXT.get(reason, reason), "by": by, "at": stopped_at}
         if detail:
             stop_entry["detail"] = detail
+        duration = float(result.duration_s)
+        extra: dict[str, Any] = {}
+        if cut is not None:
+            cut_s, slept_s, suspended_at = cut
+            cut_s = max(0.0, min(cut_s, duration))
+            extra = {"cut_at_s": round(cut_s, 3), "slept_s": round(slept_s, 1), "suspended_at": suspended_at,
+                     "recorded_s": round(duration, 3)}
+            removed = duration - cut_s
+            duration = cut_s
+            stop_entry["at"] = stopped_at = suspended_at
+            route = clip_route(route, cut_s)
+            log.warning("Ruhezustand während der Aufnahme (%.0f s): Aufnahme endet bei %.0f s statt %.0f s",
+                        slept_s, cut_s, cut_s + removed)
+        else:
+            removed = 0.0
         rec.update_meta(
             ["recording"],
             {
                 **(rec.load_meta().get("recording") or {}),
                 "status": "stopped",
                 "stopped_at": stopped_at,
-                "duration_s": round(result.duration_s, 3),
+                "duration_s": round(duration, 3),
                 "inserted_silence_s": {
-                    "mic": round(result.mic.inserted_silence_s, 3),
-                    "remote": round(result.remote.inserted_silence_s, 3),
+                    "mic": round(max(0.0, result.mic.inserted_silence_s - removed), 3),
+                    "remote": round(max(0.0, result.remote.inserted_silence_s - removed), 3),
                 },
                 "warnings": result.warnings,
                 "stop": stop_entry,
+                **extra,
                 **({"autostop": info} if info else {}),
             },
         )
-        prev_route = (rec.load_meta().get("recording") or {}).get("route") or {}
-        if route or self.switches:
+        prev_route = clip_route((rec.load_meta().get("recording") or {}).get("route") or {}, extra.get("cut_at_s"))
+        if route or self.switches or extra:
             rec.update_meta(["recording", "route"], {**prev_route, **route, "devices_at_stop": devices_now})
         log.info("Aufnahme beendet: %s (%s)%s", reason, by, f" - {detail}" if detail else "")
         self.ui.set_recording_state(False, "")
@@ -557,6 +621,43 @@ class Controller:
         if result.unassigned_speakers and self.cfg.ui.open_review_after_processing and "identify" in result.steps_done:
             self.ui.open_review(rec)
 
+    # -- suspend during a recording (0.5.2) ----------------------------------------------------------
+    def _slept_total(self) -> float:
+        if self.sleep_reader is None:
+            from callrec.detection import _default_sleep_reader
+
+            try:
+                self.sleep_reader = _default_sleep_reader()
+            except Exception:  # noqa: BLE001 - without the API there is no suspend detection
+                self.sleep_reader = lambda: 0.0
+        try:
+            return float(self.sleep_reader())
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    def _elapsed_s(self) -> float:
+        st = self._sleep
+        if st is None:
+            return 0.0
+        return max(0.0, (self.clock() - st["started"]).total_seconds())
+
+    def _sleep_cut(self) -> tuple[float, float, str] | None:
+        """(end of the recording in s, seconds slept, suspend time) when the PC slept during the running
+        recording; None otherwise. The end is the suspend point: the wall clock jumped by the time slept,
+        so it is "now minus slept" - but never more than a few seconds after the last health check before."""
+        st = self._sleep
+        if st is None:
+            return None
+        slept = self._slept_total() - float(st["base"])
+        if slept < SLEEP_STOP_S:
+            return None
+        elapsed = self._elapsed_s()
+        cut = max(0.0, elapsed - slept)
+        if st.get("last_tick_s"):
+            cut = min(cut, float(st["last_tick_s"]) + SLEEP_TICK_SLACK_S)
+        at = (st["started"] + timedelta(seconds=cut)).astimezone().isoformat()
+        return cut, slept, at
+
     # both streams dead this long (devices removed, PC was asleep): stop cleanly with what was recorded
     DEVICE_LOST_STOP_S = 10.0
     FOLLOW_GRACE_S = 20.0
@@ -566,6 +667,14 @@ class Controller:
         if self.recorder is None:
             return []
         recorder = self.recorder
+        with self._lock:
+            cut = self._sleep_cut()
+            if cut is None and self._sleep is not None:
+                self._sleep["last_tick_s"] = self._elapsed_s()
+        if cut is not None:
+            log.warning("Ruhezustand während der Aufnahme erkannt (%.0f s) - Aufnahme wird beendet", cut[1])
+            self.stop(SLEEP, session=self._session, by="automatic", detail=SLEEP_DETAIL)
+            return []
         warnings = recorder.health_warnings()
         dead = getattr(recorder, "all_streams_dead_s", lambda: 0.0)()
         # following the call app to another device takes a few seconds: give it that time first

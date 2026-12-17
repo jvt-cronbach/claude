@@ -120,6 +120,9 @@ def speaker_overview(rec: Recording) -> list[SpeakerOverview]:
         if not samples and spk_utts:
             u = max(spk_utts, key=lambda u: u.end - u.start)
             samples = [Sample([(u.start, min(u.end, u.start + 15.0))])]
+        if not samples and spk_turns:  # only overlapped speech, no words: its longest turn rather than nothing
+            t = max(spk_turns, key=lambda t: t.end - t.start)
+            samples = [Sample([(t.start, min(t.end, t.start + 15.0))])]
         span = (samples[0].pieces[0][0], samples[0].pieces[-1][1]) if samples else None
         text = _sample_text(spk_utts) or (_fragment_text(rec, spk_turns) if info.minor else "")
         out.append(SpeakerOverview(sid, info.label, info.name, info.score, info.source, talk, len(spk_utts),
@@ -291,9 +294,14 @@ def apply_assignments(
             continue  # stays an automatic (re-checkable) assignment
         touched.add(a.speaker_id)
         if info.source == SOURCE_AUTO and info.profile_id and not unchanged_auto:
-            # an automatic name you corrected: the profile it came from gets a "corrected" entry
+            # an automatic name you corrected: the profile it came from gets a "corrected" entry, and everything
+            # this recording taught that profile without your decision is undone (0.5.2: more names are given
+            # without asking - a wrong one must leave no trace in the person's voice profile)
             outcomes.append((info.profile_id, {"speaker": a.speaker_id, "how": "corrected", "score": info.score,
                                                "folder": rec.folder.name}))
+            if profiles.forget(rid, sources=("auto", "sole"), profile_id=info.profile_id):
+                messages.append(f"{info.label}: was das Stimmprofil von {info.name} aus dieser Aufnahme automatisch "
+                                "gelernt hatte, ist zurückgenommen.")
         link_profile = (info.preselect_profile_id if info.preselect_profile_id and info.preselect_name
                         and info.preselect_name.casefold() == name.casefold() else "")
         was_suggested = bool(info.preselect_name) and info.preselect_name.casefold() == name.casefold()
