@@ -68,7 +68,7 @@ MIC_SETTINGS = ("Einstellungen → Allgemein → Mikrofon bzw. Windows-Einstellu
 # microphone, much quieter than your own voice and a little later - nothing is wrong, the copies are removed
 HEADSET_LEAK_INFO = (
     "Die Gegenseite ist leise auf dem eigenen Mikrofon zu hören – typisch für offene Headsets (z. B. "
-    "Knochenschall-Kopfhörer). Das ist kein Fehler: doppelt erkannte Wörter werden aus der eigenen Spur entfernt, die "
+    "Knochenschall-Kopfhörer). Das ist kein Fehler: doppelt erkannte, leise Kopien werden aus der eigenen Spur entfernt, die "
     "Stimme der Gegenseite wird nie für die eigene gehalten.")
 HEADSET_LEAK_MIN_OWN_S = 20.0  # you spoke on your own for at least this long (the mic is yours, not a copy)
 LISTEN_SETTINGS = ("Windows-Systemsteuerung → Sound → Aufnahme → Mikrofon → Eigenschaften → Abhören: "
@@ -328,8 +328,9 @@ def check(
         rep.warnings.append(
             "Die Gegenseite war auch auf dem Mikrofon zu hören"
             + (f" ({leak_frac:.0%} ihrer Wörter)" if leak_n >= MIN_WORDS else "")
-            + " – Lautsprecher, Freisprechen oder ein offenes Headset (z. B. Knochenschall). Die doppelt erkannten "
-            "Wörter werden im Transkript nur einmal, bei der Gegenseite, geführt. Abhilfe: geschlossenes Headset "
+            + " – Lautsprecher, Freisprechen oder ein offenes Headset (z. B. Knochenschall). Doppelt erkannte "
+            "Wörter, die auf dem Mikrofon deutlich leiser sind als die eigene Stimme, werden im Transkript nur einmal, "
+            "bei der Gegenseite, geführt. Abhilfe: geschlossenes Headset "
             f"verwenden, Lautstärke senken; {MIC_SETTINGS}.{device_hint}")
     measured = [s for s in sorted(rep.self_suspects) if rep.measured_self(s)]
     if measured:

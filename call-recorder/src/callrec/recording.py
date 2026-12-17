@@ -236,11 +236,17 @@ class Recording:
         """(mic, remote) as linear RMS per 20 ms frame, or None (recorded before 0.5.2 / deleted)."""
         if not self.envelopes_path.exists():
             return None
+        import zipfile
+
         try:
             with np.load(self.envelopes_path, allow_pickle=False) as data:
-                return (10 ** (data["mic"].astype(np.float32) / 20), 10 ** (data["remote"].astype(np.float32) / 20))
-        except (OSError, ValueError, KeyError):
+                mic, remote = np.asarray(data["mic"]), np.asarray(data["remote"])
+        except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
+            # empty / truncated / not an npz (e.g. a write cut off): treated like a recording without envelopes
             return None
+        if mic.ndim != 1 or remote.ndim != 1 or not mic.size or not remote.size:
+            return None
+        return 10 ** (mic.astype(np.float32) / 20), 10 ** (remote.astype(np.float32) / 20)
 
     def load_self_embedding(self) -> np.ndarray | None:
         if not self.embeddings_path.exists():

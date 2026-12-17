@@ -32,8 +32,9 @@ margin, too little speech, no participant list, a name not linked to a profile, 
   clearly closer (calibrated score, :mod:`callrec.speakers.calibrate`), a mature profile of the named
   person that clearly does not match, a voice that sounds like one already named, two clearly different
   voices merged by the speaker limit, "nie automatisch". No profile, a modest score or an invited person
-  without a profile are *absence* of evidence and never a reason to ask. Ad-hoc calls (no participant list)
-  with one remote voice that clearly matches a mature profile are named (rule ``known``).
+  without a profile are *absence* of evidence and never a reason to ask. Names are given only to participants
+  of the call (invitation or entered): in an ad-hoc call (no participant list) one remote voice that clearly
+  matches a mature profile stays "Sprecher n" - the profile is only pre-selected in the dialog (one click).
 * ``uncertain``: the behaviour of 0.4.1-0.5.1 (``confirm_below``: weak or missing voice evidence asks).
 * ``never``: the same names as ``contradiction``; contradictions stay open voices ("Sprecher n"), but the
   guided processing never opens the dialog and the summary never waits.
@@ -54,11 +55,9 @@ RULE_SINGLE = "single"
 RULE_PROFILE = "profile"
 RULE_ELIMINATION = "elimination"
 RULE_ALWAYS = "always"
-RULE_KNOWN = "known"
 RULE_TEXT = {RULE_SINGLE: "einzige weitere Person des Termins", RULE_PROFILE: "Stimmprofil",
              RULE_ELIMINATION: "Ausschluss (alle anderen Teilnehmenden erkannt)",
-             RULE_ALWAYS: "Stimmprofil („immer erkennen“)",
-             RULE_KNOWN: "bekannte Stimme (ausgereiftes Stimmprofil, ohne Teilnehmerliste)"}
+             RULE_ALWAYS: "Stimmprofil („immer erkennen“)"}
 POLICY_CONTRADICTION, POLICY_UNCERTAIN, POLICY_NEVER = "contradiction", "uncertain", "never"
 POLICIES = (POLICY_CONTRADICTION, POLICY_UNCERTAIN, POLICY_NEVER)
 POLICY_TEXT = {POLICY_CONTRADICTION: "Nachfragen nur bei Widerspruch (Standard)",
@@ -67,11 +66,15 @@ POLICY_TEXT = {POLICY_CONTRADICTION: "Nachfragen nur bei Widerspruch (Standard)"
 # shown next to the setting in both UIs; the numbers are the measured trade-off (README "Nachfragen")
 ASK_POLICY_HELP = (
     "Nur bei Widerspruch: Im Gespräch zu zweit bekommt die Stimme der Gegenseite ohne Rückfrage den Namen der "
-    "eingeladenen Person – auch ohne Stimmprofil. Gefragt wird nur, wenn etwas dagegen spricht (eine andere bekannte "
-    "Stimme passt deutlich besser, ein ausgereiftes Stimmprofil passt deutlich nicht). In Testreihen (offenes "
-    "Headset): rund 40 statt 93 Rückfragen je 100 Gespräche; dafür ungeprüft falsche Namen in 3 statt 0 von 100 "
-    "Gesprächen – vor allem, wenn statt der eingeladenen Person jemand anderes teilnimmt. Jeder automatische Name ist im Transkript als automatisch markiert und mit einem "
+    "eingeladenen Person – auch ohne Stimmprofil (stehen weitere Personen mit Absage oder ohne Zusage auf der "
+    "Einladung, wird ein Name ohne passendes Stimmprofil einmal bestätigt). Gefragt wird nur, wenn etwas dagegen "
+    "spricht (eine andere bekannte Stimme passt deutlich besser, ein ausgereiftes Stimmprofil passt deutlich nicht). "
+    "In Testreihen (offenes Headset): rund 40 statt 93 Rückfragen je 100 Gespräche; dafür ungeprüft falsche Namen in "
+    "3 bis 5 statt 0 von 100 Gesprächen – vor allem, wenn statt der eingeladenen Person jemand anderes teilnimmt: "
+    "Diese Person bekommt dann im Gespräch zu zweit ohne Rückfrage den Namen der eingeladenen Person. Jeder automatische Name ist im Transkript als automatisch markiert und mit einem "
     "Klick korrigierbar; die Korrektur nimmt alles zurück, was das Stimmprofil daraus gelernt hat. "
+    "Namen gibt es nur für Teilnehmende des Gesprächs: Ohne Teilnehmerliste ist eine klar passende bekannte "
+    "Stimme im Dialog nur vorbelegt (ein Klick bestätigt). "
     "Bei Unsicherheit: Verhalten bis 0.5.1. Nie: offene Stimmen bleiben „Sprecher n“. Nicht per Preset einstellbar.")
 
 
@@ -284,11 +287,16 @@ def _joint(voices: list[Voice], cand_idx: list[int], scores: dict[str, dict[int,
 
 def identify(voices: list[Voice], cands: list[Cand], others: list[VoiceProfile], params: Params, *,
              recording: str = "", has_participants: bool = True, mic_unreliable: bool = False,
-             merged_apart: bool = False, cal: Any = None) -> dict[str, Outcome]:
+             merged_apart: bool = False, cal: Any = None, participant_list: bool | None = None,
+             ) -> dict[str, Outcome]:
     """Decide for every open voice. ``voices``: remote speakers (fragments and your own voice with
     ``blocked`` set, your assignments with ``decided``). ``cands``/``others``: from
     :func:`build_candidates`. ``merged_apart``: the speaker limit merged clearly different voices.
-    ``cal``: :class:`callrec.speakers.calibrate.Calibrator` over the profiles (None = raw scores only)."""
+    ``cal``: :class:`callrec.speakers.calibrate.Calibrator` over the profiles (None = raw scores only).
+    ``participant_list``: the recording has an invitation / participant list at all (even if nobody on it can
+    be a voice, e.g. only a meeting room or only people who are excluded); default: ``has_participants``. With a
+    list or without, nobody outside the participants is ever named (without a list a clearly matching mature
+    profile is only pre-selected)."""
     from callrec.speakers import calibrate as C
 
     P = params
@@ -426,6 +434,36 @@ def identify(voices: list[Voice], cands: list[Cand], others: list[VoiceProfile],
     expected_free = [c for c in free if c.expected]
     expected_all = [c for c in cands if c.expected]
 
+    def other_participants(c: Cand) -> list[int]:
+        """Indices of the other people of the invitation who may be this voice although not expected (declined,
+        optional without an answer): with them the call is not a plain two-person call."""
+        return [j for j, x in enumerate(cands) if x is not c and x.kind == "participant"]
+
+    def participant_rival(v: Voice, c: Cand) -> tuple[float, VoiceProfile, Cand] | None:
+        """0.5.2: another participant of the call (e.g. one who declined and came anyway) whose profile clearly
+        fits the voice better than the expected one - positive contrary evidence, a question (never a silent name
+        either way). Calibrated where possible, else the raw bars of the "somebody else known" guard."""
+        if v.embedding is None:
+            return None
+        own_c = scores.get(v.sid, {}).get(cands.index(c))
+        co_c = cal_own(c, v.embedding)
+        best: tuple[float, VoiceProfile, Cand] | None = None
+        for j in other_participants(c):
+            x = cands[j]
+            s = scores.get(v.sid, {}).get(j)
+            if s is None or s < P.threshold or not x.hard:
+                continue
+            cp = cal_own(x, v.embedding)
+            if cp is not None:
+                clear = cp >= C.STRONG if co_c is None else (cp >= C.ACCEPT and cp >= co_c + C.RIVAL_MARGIN)
+            else:
+                clear = s >= P.fallback_other if own_c is None else s >= max(P.single_guard_min,
+                                                                             own_c + P.single_guard_margin)
+            if clear and (best is None or s > best[0]):
+                prof = max(x.hard, key=lambda q: q.score(v.embedding, recording) or -9.0)  # type: ignore[arg-type]
+                best = (s, prof, x)
+        return best
+
     # 1. exactly one other expected participant and exactly one remote voice
     remote = [v for v in voices if not v.blocked]
     if P.single and len(expected_all) == 1 and len(remote) == 1 and open_v and remote[0] is open_v[0]:
@@ -438,10 +476,13 @@ def identify(voices: list[Voice], cands: list[Cand], others: list[VoiceProfile],
         mature = cal_mature(c)
         cf = cal_fields(co, cr, c)
         enough = v.speech_s >= P.min_match_speech_s and v.embedding is not None
-        question = ""  # "" | never | mismatch | guard
+        question = ""  # "" | never | mismatch | guard | participant
         rival: tuple[float, VoiceProfile] | None = None  # (raw score, profile) shown as "klingt eher wie"
+        p_rival = participant_rival(v, c) if not P.legacy and enough else None
         if never:
             question = "never"
+        elif p_rival is not None:
+            question, rival = "participant", (p_rival[0], p_rival[1])
         elif P.legacy:
             g = guard(v.sid, own, single=True)
             if own is not None and own < P.threshold and v.speech_s >= P.min_match_speech_s:
@@ -486,6 +527,16 @@ def identify(voices: list[Voice], cands: list[Cand], others: list[VoiceProfile],
                      + (f"; klingt eher wie {o.suggestion[0]} ({o.suggestion[2]:.2f}, nicht eingeladen)"
                         if o.suggestion is not None else "") + " – kam jemand anderes? Bitte bestätigen")
             explain(o, "mismatch", own_score=_r(own), reason=o.why, **cf)
+        elif question == "participant":
+            assert p_rival is not None
+            o.preselect, o.preselect_email, o.preselect_score = c.label, c.person.email, _r(own)
+            o.suggestion = (p_rival[2].label, p_rival[2].person.email, float(p_rival[0]))
+            o.why = (f"erwartet ist nur {c.label}, die Stimme passt aber zum Stimmprofil von {p_rival[2].label} "
+                     f"({p_rival[0]:.2f}, ebenfalls auf der Einladung)"
+                     + (f" eher als zu dem von {c.label} ({own:.2f})" if own is not None else "")
+                     + " – bitte bestätigen")
+            explain(o, "guard", rival=p_rival[2].label, rival_score=_r(p_rival[0]), own_score=_r(own), reason=o.why,
+                    participant_rival=True, **cf)
         elif question == "guard":
             assert rival is not None
             o.preselect, o.preselect_email, o.preselect_score = c.label, c.person.email, _r(own)
@@ -533,13 +584,19 @@ def identify(voices: list[Voice], cands: list[Cand], others: list[VoiceProfile],
                 o.confirm = P.confirm_below > 0 and (own is None or own < P.confirm_below or merged_apart or (
                     w_s is not None and own is not None and w_s[0] >= own - P.margin))
             else:
-                # two clearly different voices merged into this one: somebody else spoke too (contrary evidence)
-                o.confirm = P.policy == POLICY_CONTRADICTION and merged_apart
+                # two clearly different voices merged into this one: somebody else spoke too (contrary evidence);
+                # other people of the invitation (declined, optional) may have come instead: not a plain
+                # two-person call - without voice evidence for the named person the name is confirmed once
+                plain = not other_participants(c)
+                o.confirm = P.policy == POLICY_CONTRADICTION and (merged_apart or (not plain and (
+                    own is None or own < P.confirm_below)))
             evid = (f" (Stimmprofil {own:.2f}" + (f", kalibriert {co:+.1f}" if co is not None else "") + ")"
                     if own is not None else " (ohne Stimmvergleich)" if not P.legacy else "")
             o.why = RULE_TEXT[RULE_SINGLE] + evid + (
                 f"; Profil „{linked}“ mit {c.label} verknüpft" if linked else "") + (
-                f"; Stimmprofil nicht aktualisiert: {doubt}" if doubt else "")
+                f"; Stimmprofil nicht aktualisiert: {doubt}" if doubt else "") + (
+                "; weitere Eingeladene (abgesagt oder optional) könnten teilgenommen haben – bitte bestätigen"
+                if not P.legacy and o.confirm and not merged_apart else "")
             explain(o, "named", no_learn=doubt, linked_profile=linked, **cf)
         return out
 
@@ -689,9 +746,13 @@ def identify(voices: list[Voice], cands: list[Cand], others: list[VoiceProfile],
                 "vertauscht? Bitte bestätigen" if not P.legacy and swap is not None else "")
             explain(o, "named", **cf)
 
-    # 3b. no participant list (ad-hoc call), one remote voice that clearly matches a mature profile: named
+    # 3b. no participant list (ad-hoc call), one remote voice that clearly matches a mature profile: never a name
+    #     (names only for participants of the call) - the profile is pre-selected in the dialog, one click
+    known_pre: dict[str, tuple[VoiceProfile, float, float, float]] = {}
     left_v = still_open()
-    if (not P.legacy and not has_participants and cal_ok and len(remote_all := [v for v in voices if not v.blocked]) == 1
+    if participant_list is None:
+        participant_list = has_participants
+    if (not P.legacy and not has_participants and not participant_list and cal_ok and len(remote_all := [v for v in voices if not v.blocked]) == 1
             and len(left_v) == 1 and left_v[0] is remote_all[0] and left_v[0].embedding is not None
             and left_v[0].speech_s >= P.min_match_speech_s):
         v = left_v[0]
@@ -703,11 +764,7 @@ def identify(voices: list[Voice], cands: list[Cand], others: list[VoiceProfile],
             raw_k = prof.score(v.embedding, recording) if v.embedding is not None else None
             if (best_k >= C.STRONG and best_k - second_k >= C.RIVAL_MARGIN and cal.mature(prof.id)
                     and raw_k is not None and raw_k >= P.alone_threshold):
-                o = out[v.sid]
-                o.name, o.email, o.rule, o.score, o.profile_id = prof.name, prof.email, RULE_KNOWN, _r(raw_k), prof.id
-                o.why = (f"{RULE_TEXT[RULE_KNOWN]}: kalibriert {best_k:+.1f}, nächste bekannte Stimme {second_k:+.1f}"
-                         + (f" (Stimmprofil {raw_k:.2f})" if raw_k is not None else ""))
-                explain(o, "named", calibrated=round(best_k, 2), second_calibrated=round(second_k, 2), mature=True)
+                known_pre[v.sid] = (prof, best_k, second_k, raw_k)
 
     # 4. everything still open: why not, and the best suggestion (pre-selected, one click)
     for v in still_open():
@@ -777,7 +834,16 @@ def identify(voices: list[Voice], cands: list[Cand], others: list[VoiceProfile],
         joint = pairs.get(v.sid)
         best = ranked[0] if ranked else None
         unprof_left = [c for j, c in enumerate(cands) if c in free and c.expected and not c.hard and j not in done_c]
-        if best is not None and not cands[best[1]].auto_ok and best[0] >= P.threshold:
+        if v.sid in known_pre:
+            prof, best_k, second_k, raw_k = known_pre[v.sid]
+            o.preselect, o.preselect_email, o.preselect_profile_id = prof.name, prof.email, prof.id
+            o.preselect_score = _r(raw_k)
+            o.suggestion = (prof.name, prof.email, float(raw_k))
+            reason += (f"; vorausgewählt: {prof.name} – bekannte Stimme (ausgereiftes Stimmprofil {raw_k:.2f}, "
+                       f"kalibriert {best_k:+.1f}, nächste bekannte Stimme {second_k:+.1f}) – einmal bestätigen")
+            extra = {"known_voice": prof.name, "calibrated": round(best_k, 2),
+                     "second_calibrated": round(second_k, 2), "mature": True}
+        elif best is not None and not cands[best[1]].auto_ok and best[0] >= P.threshold:
             c = cands[best[1]]  # "nie automatisch": the closest person is still offered
             o.preselect, o.preselect_email, o.preselect_score = c.label, c.person.email, _r(best[0])
         elif prob and (best is None or prob[0][0] > best[0]) and prob[0][0] >= P.suggest_min:

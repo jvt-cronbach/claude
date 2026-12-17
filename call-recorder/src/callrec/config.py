@@ -668,7 +668,9 @@ def apply_preset(cfg: Config, preset: dict[str, Any], name: str) -> Config:
             values = dict(values)
             for k in keys:
                 if k in values:
-                    del values[k]
+                    v = values.pop(k)
+                    if (section, k) == ("speakers", "confirm_below") and v == SpeakerConfig().confirm_below:
+                        continue  # written into every preset saved up to 0.5.1 (the old default): no choice, no notice
                     dropped.append(f"{section}.{k}")
             allowed[section] = values
     for (section, k), bad in PRESET_FORBIDDEN_VALUES.items():
@@ -887,7 +889,7 @@ ASK_POLICY_NOTES = {
         "Rückfrage. Jeder automatische Name bleibt im Transkript als automatisch markiert und lässt sich mit einem "
         "Klick korrigieren. Bisheriges Verhalten: Einstellungen › Sprecher › Nachfragen „bei Unsicherheit“."),
     "uncertain": (
-        "Sprechererkennung (0.5.2): Ihre geänderte Schwelle für Rückfragen (confirm_below) bleibt gültig – "
+        "Sprechererkennung (0.5.2): Die geänderte Schwelle für Rückfragen (confirm_below) bleibt gültig – "
         "Einstellung „Nachfragen bei Unsicherheit“. Neu wählbar: „nur bei Widerspruch“ (Standard) und „nie“ "
         "(Einstellungen › Sprecher)."),
     "never": (

@@ -146,8 +146,8 @@ def cmd_speakers_report(args: argparse.Namespace) -> int:
     for line in report.text_lines(data):
         print(line)
     out = report.export(data, Path(args.out) if args.out else report.default_path())
-    print(f"\nAnonymisierte Auswertung gespeichert (ohne Ton, Text, Stimmmerkmale"
-          f"{'' if args.names else ', Namen als „Person n“'}): {out}")
+    print(f"\n{'Auswertung mit Namen' if args.names else 'Anonymisierte Auswertung'} gespeichert (ohne Ton, Text, "
+          f"Stimmmerkmale{'' if args.names else ', Namen als „Person n“'}): {out}")
     return 0
 
 

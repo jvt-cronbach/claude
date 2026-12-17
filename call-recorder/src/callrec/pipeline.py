@@ -47,6 +47,7 @@ from callrec.transcript import (
     render_lines,
     render_markdown,
     speaker_lists,
+    unreviewed_auto_names,
 )
 from callrec.userfiles import Rule, apply_replacements
 from callrec.versions import adopt_legacy, fingerprint, latest, write_version
@@ -1224,7 +1225,8 @@ class Pipeline:
         # recording itself taught a profile never counts for it
         cal = Calibrator([p for p in profiles if not is_one_of(p.person, me_all)], ignore_recording=rec.uid)
         outcomes = identify(voices, cands, others, params, recording=rec.uid, has_participants=bool(participants),
-                            mic_unreliable=report.mic_unreliable, merged_apart=merged_apart, cal=cal)
+                            mic_unreliable=report.mic_unreliable, merged_apart=merged_apart, cal=cal,
+                            participant_list=bool(classified) or bool(meta.get("event")))
         learn: list[Any] = []
         for sid, o in outcomes.items():
             info = speakers[sid]
@@ -1385,14 +1387,18 @@ class Pipeline:
         self._apply_self_name(rec, speakers)
         # 0.5.2: the other side audible on the microphone - their words on the mic transcript are copies
         # (they would appear twice, once under your name): kept once, under the remote speaker
-        from callrec.speakers.leakage import echo_source, leaked_mic_words, without_words
+        from callrec.speakers.leakage import LeakReport, echo_source, leaked_mic_words, to_db, without_words
 
         ident0 = ((rec.load_meta().get("processing") or {}).get("identification") or {})
         source_ok = echo_source(ident0.get("trackcheck"))
         echo_removed = 0
-        if source_ok is not None:
+        leak0 = LeakReport.from_dict((ident0.get("trackcheck") or {}).get("leak"))
+        env = rec.load_envelopes() if source_ok is not None and leak0 is not None else None
+        if source_ok is not None and env is not None and leak0 is not None and leak0.own_level_db is not None:
+            # only words that are quiet on the microphone (a copy, not your own voice) - measured, never guessed
             mine = {sid for sid, s in speakers.items() if s.source == SOURCE_SELF_ECHO}
-            drop = leaked_mic_words(mic, remote, turns, lambda sid: sid not in mine and source_ok(sid))
+            drop = leaked_mic_words(mic, remote, turns, lambda sid: sid not in mine and source_ok(sid),
+                                    mic_db=to_db(env[0]), own_level_db=leak0.own_level_db)
             if drop:
                 mic = without_words(mic, drop)
                 echo_removed = len(drop)
@@ -1647,11 +1653,14 @@ class Pipeline:
         notice = " ".join(missing_notes(rec.load_meta()))
         if notice:
             result.remote_missing = notice
+        # automatic names nobody confirmed: one line in the head of the document (not an instruction to the model)
+        unreviewed = unreviewed_auto_names(speakers, {u.speaker for u in utterances})
         n, _new = write_version(rec, "summary", render_summary_md(
             rec.title(), body, served, created,
             local=bool(getattr(getattr(summarizer, "provider", None), "is_local", True)),
-            provider=str(llm.get("provider", "")), notice=notice,
+            provider=str(llm.get("provider", "")), notice=notice, unreviewed=unreviewed,
         ), fp, settings)
         rec.update_meta(["processing", "summary"], {**llm, "version": n, "missing_sections": missing, "finished_at": _now_iso(),
-                                                    "speaker_names": speaker_names(speakers)})
+                                                    "speaker_names": speaker_names(speakers),
+                                                    "unreviewed_auto": unreviewed})
         log.info("Zusammenfassung v%d erstellt (%s, Modell %s)", n, llm.get("provider", "?"), served)

@@ -654,7 +654,10 @@ class Controller:
         elapsed = self._elapsed_s()
         cut = max(0.0, elapsed - slept)
         if st.get("last_tick_s"):
-            cut = min(cut, float(st["last_tick_s"]) + SLEEP_TICK_SLACK_S)
+            # the wall clock may be corrected on wake-up (time sync): never before the last health check that ran
+            # while awake (that audio was recorded), never more than a few seconds after it
+            last = float(st["last_tick_s"])
+            cut = min(max(cut, last), last + SLEEP_TICK_SLACK_S)
         at = (st["started"] + timedelta(seconds=cut)).astimezone().isoformat()
         return cut, slept, at
 

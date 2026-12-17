@@ -6,7 +6,9 @@ speaker rules then used the wrong people. "Termine neu zuordnen und Sprecher neu
 ``callrec speakers rebind --from ... --to ...``) looks up, with the calendar of 0.5.1, the event that
 really overlaps each recording of a date range, shows a preview, backs up the voice profiles and the
 speaker data, then replaces event and participants and re-runs the speaker recognition. People you
-added by hand (in the speaker assignment) stay; your own assignments are never changed.
+added by hand (at the start, via "Teilnehmende bearbeiten" or in the speaker assignment) stay; your own
+assignments are never changed; an event you assigned yourself ("Termin zuordnen") and recordings already
+reduced or being deleted by the retention are left as they are.
 """
 
 from __future__ import annotations
@@ -68,6 +70,16 @@ def plan(recordings: list[Any], calendar: Any, start: date, end: date) -> Rebind
             continue
         st = rec.started_at()
         assert st is not None
+        if (meta.get("event_assigned") or {}).get("by") == "user":
+            # "Termin zuordnen": your own choice, even if it is an event of another day - never overridden
+            rp.notes.append(f"{st:%d.%m.%Y %H:%M}: Termin selbst zugeordnet – unverändert.")
+            continue
+        from callrec.retention import pending_scope, removed_scope
+
+        if removed_scope(meta) or pending_scope(meta):
+            # reduced or being deleted by the retention: nothing is written into it any more
+            rp.notes.append(f"{st:%d.%m.%Y %H:%M}: Aufnahme bereits (teilweise) gelöscht – unverändert.")
+            continue
         try:
             found = calendar.events_for_recording(st, st + timedelta(seconds=max(rec.duration(), 60.0)))
         except Exception as exc:  # noqa: BLE001 - offline / not signed in: reported, nothing changes
@@ -96,7 +108,9 @@ def apply(store: Any, rp: RebindPlan, rerun: Any) -> list[str]:
         rec = c.rec
         meta = rec.load_meta()
         old = [Person.from_dict(p) for p in meta.get("participants") or []]
-        by_hand = [p for p in old if p.role == "assigned"]  # added in the speaker assignment: kept
+        # entered by hand (at the start, "Teilnehmende bearbeiten": "manual"; in the speaker assignment: "assigned"):
+        # your own data, kept
+        by_hand = [p for p in old if p.role in ("assigned", "manual")]
         new = list(c.new_event.participants()) if c.new_event is not None else []
         keys = {p.key() for p in new}
         new += [p for p in by_hand if p.key() not in keys]

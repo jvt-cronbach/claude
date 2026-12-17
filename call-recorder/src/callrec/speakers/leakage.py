@@ -224,16 +224,38 @@ def mic_only_spans(mic_spans: list[tuple[float, float]], remote_env: np.ndarray,
 
 
 # -- leaked words on the mic transcript ---------------------------------------------------------------
+LEAK_WORD_MAX_REL_DB = -6.0  # a mic word this loud relative to your own speech is yours, never a leaked copy
+
+
+def word_rel_db(mic_db: np.ndarray, own_level_db: float, start: float, end: float) -> float | None:
+    """Median mic level of [start, end) relative to your own speaking level (None: outside the envelope)."""
+    a, b = max(0, int(start / FRAME_S)), min(mic_db.size, int(np.ceil(end / FRAME_S)))
+    if b <= a:
+        return None
+    return float(np.median(mic_db[a:b])) - own_level_db
+
+
 def leaked_mic_words(mic: AsrResult | None, remote: AsrResult | None, turns: list[SpeakerTurn],
-                     source_ok: Any) -> set[tuple[int, int]]:
+                     source_ok: Any, mic_db: np.ndarray | None = None,
+                     own_level_db: float | None = None) -> set[tuple[int, int]]:
     """(segment index, word index) of mic words that are copies of remote words: the same word on the
     remote track at about the same time (the remote one not later than the mic one + 0.3 s), spoken by a
-    remote speaker for which ``source_ok(sid)`` is true (the echo direction). Short words between two
-    leaked words of the same segment go with them."""
+    remote speaker for which ``source_ok(sid)`` is true (the echo direction), AND quiet on the microphone
+    (``mic_db``: the mic envelope in dB, at most ``LEAK_WORD_MAX_REL_DB`` relative to ``own_level_db``).
+    Short words between two leaked words of the same segment go with them (same level test).
+
+    The level test is what keeps your own words: both saying "genau", talking at the same time, repeating a
+    phrase of the other side - your word is at your speaking level, a leaked copy 10-35 dB below it. Without
+    the envelope or your speaking level nothing is removed."""
     from callrec.speakers import trackcheck
 
-    if mic is None or remote is None:
+    if mic is None or remote is None or mic_db is None or own_level_db is None or source_ok is None:
         return set()
+    mic_db = np.asarray(mic_db, dtype=np.float32)
+
+    def quiet(w: Any) -> bool:
+        rel = word_rel_db(mic_db, float(own_level_db), w.start, w.end)
+        return rel is not None and rel <= LEAK_WORD_MAX_REL_DB
     rem: dict[str, list[tuple[float, str]]] = {}
     index = None
     if turns:
@@ -261,13 +283,14 @@ def leaked_mic_words(mic: AsrResult | None, remote: AsrResult | None, turns: lis
             t = (w.start + w.end) / 2
             flags.append(any(-trackcheck.WORD_TOLERANCE_S <= t - rt <= trackcheck.WORD_TOLERANCE_S and rt <= t + 0.3
                              for rt, _sid in rem.get(tok, [])))
+        flags = [f if f is not True or quiet(w) else False for f, w in zip(flags, words, strict=True)]
         for wi, f in enumerate(flags):
             if f is True:
                 out.add((si, wi))
             elif f is None:
                 prev = next((flags[j] for j in range(wi - 1, -1, -1) if flags[j] is not None), None)
                 nxt = next((flags[j] for j in range(wi + 1, len(flags)) if flags[j] is not None), None)
-                if prev is True and nxt is True:
+                if prev is True and nxt is True and quiet(words[wi]):
                     out.add((si, wi))
     return out
 

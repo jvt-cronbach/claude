@@ -44,7 +44,7 @@ AUTO_SOURCES = ("auto", "sole")  # learned without a decision of yours: replaced
 MODES = ("", "never", "always")  # per person: normal | never named automatically | also when not invited
 MAX_HISTORY = 300  # outcome entries per profile ("how was this person recognised in which recording")
 # what an outcome entry says (profile manager: "automatisch erkannt" vs "selbst zugeordnet")
-AUTO_HOW = ("single", "profile", "elimination", "always", "known")
+AUTO_HOW = ("single", "profile", "elimination", "always")
 USER_HOW = ("manual", "confirmed", "corrected")
 
 

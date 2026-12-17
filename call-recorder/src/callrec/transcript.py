@@ -86,18 +86,36 @@ def speaker_lists(utterances: list[Utterance], speakers: dict[str, SpeakerInfo])
     return spoken, unassigned, silent
 
 
+def _auto_named(speakers: dict[str, SpeakerInfo], spoken_ids: set[str]) -> list[SpeakerInfo]:
+    """Voices with text named automatically and not (yet) confirmed or assigned by the user."""
+    return [s for s in speakers.values() if s.source == "auto" and s.name and not s.minor and s.id in spoken_ids]
+
+
 def auto_name_notes(speakers: dict[str, SpeakerInfo], spoken_ids: set[str]) -> list[str]:
     """ "Anna Müller (einzige weitere Person des Termins, ohne Stimmvergleich)" per automatically named voice."""
     from callrec.speakers.identify import RULE_TEXT
 
     out = []
-    for s in speakers.values():
-        if s.source != "auto" or not s.name or s.minor or s.id not in spoken_ids:
-            continue
+    for s in _auto_named(speakers, spoken_ids):
         ev = f"Stimmähnlichkeit {s.score:.2f}" if s.score is not None else "ohne Stimmvergleich"
         out.append(f"{s.name} ({RULE_TEXT.get(s.rule, s.rule or 'Stimmprofil')}, {ev}"
                    + (", unsicher – bitte bestätigen" if s.needs_confirmation else "") + ")")
     return out
+
+
+def unreviewed_auto_names(speakers: dict[str, SpeakerInfo], spoken_ids: set[str]) -> list[str]:
+    """The names of :func:`auto_name_notes` (the same voices as "Automatisch benannt" in the transcript header),
+    once each: what the summary document marks as "automatisch zugeordnet, nicht geprüft"."""
+    return list(dict.fromkeys(s.name for s in _auto_named(speakers, spoken_ids)))
+
+
+# 0.5.2: one line in the head of summary.md (written by the program, never by the language model) - the hand-over
+# to SharePoint carries it in its own header
+UNREVIEWED_PREFIX = "**Sprecher:** automatisch zugeordnet, nicht geprüft: "
+
+
+def unreviewed_line(names: list[str]) -> str:
+    return UNREVIEWED_PREFIX + ", ".join(names) if names else ""
 
 
 def render_markdown(

@@ -97,11 +97,33 @@ def anonymise(data: dict[str, Any], names: set[str]) -> dict[str, Any]:
     alias: dict[str, str] = {}
     for n in ordered:
         alias.setdefault(n.casefold(), f"Person {len(alias) + 1}")
-    text = json.dumps(data, ensure_ascii=False)
-    for n in ordered:
-        text = re.sub(re.escape(json.dumps(n, ensure_ascii=False)[1:-1]), alias[n.casefold()], text, flags=re.IGNORECASE)
-    text = re.sub(r"[\w.+-]+@[\w-]+\.[\w.-]+", "Adresse", text)  # any address left over
-    return dict(json.loads(text))
+    patterns = [(re.compile(re.escape(n), re.IGNORECASE), alias[n.casefold()]) for n in ordered]
+    address = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+
+    def text(s: str) -> str:
+        for pat, repl in patterns:
+            s = pat.sub(repl, s)
+        return address.sub("Adresse", s)  # any address left over
+
+    def walk(x: Any) -> Any:
+        # values only: a short name ("Ed", "Max") must not rewrite the field names ("expected", "max") (0.5.2)
+        if isinstance(x, str):
+            return text(x)
+        if isinstance(x, dict):
+            return {(k if _is_field(k) and k.casefold() not in alias else text(k)): walk(v) for k, v in x.items()}
+        if isinstance(x, list | tuple):
+            return [walk(v) for v in x]
+        return x
+
+    return dict(walk(json.loads(json.dumps(data, ensure_ascii=False))))
+
+
+_FIELD = re.compile(r"[a-z][a-z0-9_]*")
+
+
+def _is_field(key: str) -> bool:
+    """A field name of the format (lower-case identifier) - other keys (names, reasons as keys, dates) are data."""
+    return bool(_FIELD.fullmatch(key))
 
 
 def export(rec: Recording, out: Path, cfg: Any = None, include_names: bool = False) -> Path:

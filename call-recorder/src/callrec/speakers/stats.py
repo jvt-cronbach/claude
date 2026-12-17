@@ -14,7 +14,6 @@ from callrec.speakers.profiles import AUTO_HOW, USER_SOURCES, VoiceProfile
 
 HOW_TEXT = {"single": "automatisch (einzige weitere Person)", "profile": "automatisch (Stimmprofil)",
             "elimination": "automatisch (Ausschluss)", "always": "automatisch („immer erkennen“)",
-            "known": "automatisch (bekannte Stimme, ohne Termin)",
             "confirmed": "automatisch, von Ihnen bestätigt", "manual": "von Ihnen zugeordnet",
             "corrected": "automatisch falsch – von Ihnen korrigiert"}
 RECENT = 5

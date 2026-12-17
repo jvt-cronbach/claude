@@ -388,16 +388,20 @@ class SampleClips:
             self._samples[token] = entries
         return token
 
-    def _find(self, key: tuple[str, str]) -> tuple[Path, str, list[Any], float] | None:
+    def _find(self, key: tuple[str, str], lookups: bool) -> tuple[Path, str, list[Any], float] | None:
+        """``lookups``: also the voices looked up from a recording - only while a review dialog for it is open
+        (a lookup outlives the dialog it was made for until the last dialog closes)."""
         with self._lock:
-            for entries in reversed(list(self._samples.values())):  # the newest dialog first
+            for token, entries in reversed(list(self._samples.items())):  # the newest dialog first
+                if token == "lookup" and not lookups:
+                    continue
                 if key in entries:
                     return entries[key]
         return None
 
     def url(self, rec_id: str, speaker_id: str, step: int = 0, rec: Recording | None = None) -> dict[str, Any]:
         key = (str(rec_id), str(speaker_id))
-        entry = self._find(key)
+        entry = self._find(key, lookups=rec is not None)
         if entry is None and rec is not None:
             entry = _lookup_sample(rec, str(speaker_id))
             if entry is not None:

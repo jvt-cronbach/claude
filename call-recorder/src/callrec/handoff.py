@@ -8,7 +8,8 @@ Structural guarantee: targets receive bytes that can only be produced from a
 :func:`build_summary_document`, which reads ``summary.md`` and a few header fields
 from meta.json (title, date, duration, participant names, consent confirmation, summary
 provider/model/version - also as a YAML front matter block) - never the
-transcript, audio, utterances, speaker data, voice profiles or meta.json itself.
+transcript, audio, utterances, speaker data, voice profiles or meta.json itself. The line
+"automatisch zugeordnet, nicht geprüft" comes from the head of ``summary.md`` itself (written with it).
 :func:`hand_over` rejects anything that is not exactly a SummaryDocument.
 """
 
@@ -27,7 +28,7 @@ from urllib.parse import quote
 from callrec.models import Person
 from callrec.paths import cloud_sync_root_for
 from callrec.recording import Recording
-from callrec.transcript import WEEKDAYS
+from callrec.transcript import UNREVIEWED_PREFIX, WEEKDAYS
 
 log = logging.getLogger(__name__)
 
@@ -88,6 +89,19 @@ def _strip_own_header(summary_md: str) -> str:
     return "\n".join(lines).strip()
 
 
+HEAD_LINES = 6  # title, blank, note, blank, the speaker line: never searched for inside the generated text
+
+
+def _take_unreviewed(summary_md: str) -> tuple[str, str]:
+    """(summary without the "automatisch zugeordnet, nicht geprüft" line of its head, that line or "")."""
+    lines = summary_md.splitlines()
+    for i, line in enumerate(lines[:HEAD_LINES]):
+        if line.startswith(UNREVIEWED_PREFIX):
+            rest = lines[:i] + lines[i + 2 if i + 1 < len(lines) and not lines[i + 1].strip() else i + 1:]
+            return "\n".join(rest), line
+    return summary_md, ""
+
+
 FRONT_MATTER_SCHEMA = 1
 
 
@@ -127,6 +141,7 @@ def build_summary_document(rec: Recording, include_emails: bool = False) -> Summ
     summary = rec.summary_path.read_text(encoding="utf-8")
     if not summary.startswith("# Zusammenfassung"):
         raise HandoffError("summary.md hat nicht das erwartete Format - Übergabe abgebrochen.")
+    summary, unreviewed = _take_unreviewed(summary)
     meta = rec.load_meta()
     consent = meta.get("consent") or {}
     people: list[Person] = rec.participants()
@@ -157,6 +172,7 @@ def build_summary_document(rec: Recording, include_emails: bool = False) -> Summ
         "",
         f"- **Datum:** {_fmt_date(rec)}",
         f"- **Teilnehmende:** {', '.join(names) if names else '-'}",
+        *([f"- {unreviewed}"] if unreviewed else []),
         f"- **Aufnahme:** {consent_line}",
         f"- **Quelle:** CallRecorder-Zusammenfassung{version_txt}{model_txt}. "
         "Enthält kein Transkript und keine Audiodaten.",

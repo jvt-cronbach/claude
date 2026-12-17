@@ -937,7 +937,11 @@ und optionale Teilnehmende ohne Zusage zählen nicht als erwartete Stimme. Die R
    wird nur bei einem Widerspruch: Eine andere bekannte, nicht eingeladene Stimme passt kalibriert deutlich
    besser („klingt eher wie …“), oder ein ausgereiftes Stimmprofil der eingeladenen Person passt deutlich
    nicht („statt … kam jemand anderes?“). Das Profil lernt daraus mit geringem Gewicht (ab
-   `min_learn_speech_s`, 12 s), nie, wenn etwas dagegen spricht.
+   `min_learn_speech_s`, 12 s), nie, wenn etwas dagegen spricht. Stehen weitere Personen auf der Einladung,
+   die abgesagt oder als optionale Teilnehmende nicht zugesagt haben, ist es kein reines Zweiergespräch:
+   Passt die Stimme klar besser zum Stimmprofil einer dieser Personen, wird nachgefragt (mit beiden Namen zur
+   Auswahl); sonst bekommt die Stimme den Namen der erwarteten Person, der ohne passendes Stimmprofil einmal
+   bestätigt wird.
 2. **Stimmprofil**: Es konkurrieren nur die Teilnehmenden. Gesucht ist die beste Gesamtverteilung der
    Stimmen auf die Personen (jede Person höchstens einmal). Ein Name wird vergeben, wenn die Ähnlichkeit
    mindestens `match_threshold` (0,45) erreicht und jede andere, fast gleich gute Verteilung diese
@@ -954,9 +958,12 @@ und optionale Teilnehmende ohne Zusage zählen nicht als erwartete Stimme. Die R
 4. **Alles Übrige** bleibt offen, aber mit dem wahrscheinlichsten Namen und seiner Ähnlichkeit
    vorbelegt; *Alle Vorschläge übernehmen* bestätigt sie mit einem Klick. Ohne Teilnehmerliste wird nur
    eine bekannte Stimme vorbelegt, die klar am nächsten ist (≥ 0,70).
-5. **Spontanes Gespräch ohne Termin** (seit 0.5.2): Genau eine Stimme der Gegenseite, die kalibriert klar
-   zu einem ausgereiften Stimmprofil passt (und klar vor allen anderen liegt), bekommt dessen Namen
-   (Regel „bekannte Stimme“, lernt nichts dazu).
+5. **Spontanes Gespräch ohne Termin**: Namen werden nur an Teilnehmende des Gesprächs vergeben (aus der
+   Einladung oder eingetragen). Passt genau eine Stimme der Gegenseite kalibriert klar zu einem
+   ausgereiften Stimmprofil (und liegt klar vor allen anderen), bleibt sie trotzdem „Sprecher n“ in
+   Transkript und Zusammenfassung; im Dialog „Sprecher zuordnen“ ist dieses Profil vorbelegt und wird mit
+   einem Klick bestätigt. Erst die Bestätigung vergibt den Namen; gelernt wird vorher nichts. Bei „Nie
+   nachfragen“ kommt kein Dialog, die Stimme bleibt „Sprecher n“.
 
 Weitere Bedingungen: mindestens `min_match_speech_s` (6 s) Sprache ohne Überlappung (Stimmmerkmale
 werden nur aus Abschnitten ohne gleichzeitiges Sprechen anderer gebildet); Ihre eigene Identität wird nie
@@ -978,16 +985,19 @@ unter der Schwelle, gegen wen der Abstand fehlte – steht im Dialog unter „Wa
 Ein bisher eingestelltes `confirm_below = 0.75` (der alte Standard) wird einmalig zu „nur bei Widerspruch“,
 ein geänderter Wert zu „bei Unsicherheit“ (`0` zu „Nie“); die Einstellung lässt sich nicht per Preset
 setzen. **Jeder automatische Name bleibt sichtbar:** Der Transkriptkopf nennt ihn mit Regel und Beleg
-(„Automatisch benannt: Anna – einzige weitere Person (ohne Stimmvergleich)“), der Dialog zeigt ihn unter
-„Warum?“, und eine Korrektur ist ein Klick in „Sprecher zuordnen“ – sie nimmt alles zurück, was das Profil
+(„Automatisch benannt: Anna – einzige weitere Person (ohne Stimmvergleich)“), der Kopf der Zusammenfassung –
+und damit auch die an SharePoint übergebene Datei – nennt alle noch nicht bestätigten automatischen Namen
+(„Sprecher: automatisch zugeordnet, nicht geprüft: Anna“; die Zeile stammt vom Programm, nicht vom
+Sprachmodell, und entfällt, sobald nach dem Bestätigen die Zusammenfassung neu erstellt ist), der Dialog
+zeigt ihn unter „Warum?“, und eine Korrektur ist ein Klick in „Sprecher zuordnen“ – sie nimmt alles zurück, was das Profil
 aus diesem Gespräch automatisch gelernt hatte.
 
 **Restrisiko** (gemessen, siehe „Abwägung“ unten): Nimmt statt der eingeladenen Person jemand Unbekanntes
 teil, dessen Stimme kein Profil hat, steht im Gespräch zu zweit der Name der eingeladenen Person im
 Transkript und in der Zusammenfassung – markiert als automatisch, aber ungeprüft. In den Testreihen mit
-offenem Headset traf das 3 von 100 Gesprächen (0.5.1: 0) – fast ausschließlich solche, in denen statt der
+offenem Headset traf das 3 bis 5 von 100 Gesprächen (0.5.1: 0) – fast ausschließlich solche, in denen statt der
 eingeladenen Person jemand anderes teilnahm; in einer absichtlich schweren Reihe mit vielen solchen Fällen
-und Fast-Doppelgängern 18 von 100. `callrec speakers report` zeigt, wie oft das bei Ihnen vorkommt. Wer das nicht hinnehmen will, wählt „Nachfragen bei Unsicherheit“.
+und Fast-Doppelgängern 17 von 100. `callrec speakers report` zeigt, wie oft das bei Ihnen vorkommt. Wer das nicht hinnehmen will, wählt „Nachfragen bei Unsicherheit“.
 
 **Kalibrierung und Reife (seit 0.5.2).** Rohe Ähnlichkeiten taugen schlecht als feste Schwelle (über ein
 anderes Gerät erreicht dieselbe Person nur 0,36–0,66, zwei verschiedene Personen über dasselbe Gerät bis
@@ -998,7 +1008,7 @@ falsche Annahmen wie falsche Ablehnungen) damit von 30 % auf 26 % bei 3 Proben j
 13 % bei 10 und von 12 % auf 10 % bei 20 Proben. Pro-Person-Schwellen und getrennte Werte je Gerät brachten nichts und sind nicht umgesetzt.
 Ein Profil gilt als **ausgereift** ab 6 bestätigten (oder durch übereinstimmende Wiederholung belegten)
 Proben von mindestens 2 Geräten bzw. 10 von einem Gerät; erst dann darf „passt deutlich nicht“ eine Frage
-auslösen, und erst dann benennt es spontane Gespräche. Kalibriert wird erst ab 4 weiteren Profilen; vorher
+auslösen, und erst dann wird es in spontanen Gesprächen vorbelegt. Kalibriert wird erst ab 4 weiteren Profilen; vorher
 gelten die festen Werte. *Stimmprofile verwalten* zeigt den Reifegrad je Profil.
 
 **Abwägung (Testreihen, 0.5.1 gegen 0.5.2).** Synthetische Gespräche mit echten wespeaker-Stimmmerkmalen über
@@ -1010,13 +1020,13 @@ Zusammenfassung).
 | Reihe (Gespräche) | Version | Dialoge je 100 | Klicks zum Auswählen je 100 | falsche autom. Namen je 100 | Gespräche mit ungeprüft falschem Namen je 100 | davon „jemand anderes kam“ | Zweiergespräche mit Dialog |
 |---|---|---|---|---|---|---|---|
 | alltagsnah (66) | 0.5.1 | 91 | 102 | 1,5 | 0 | – | 34 von 39 |
-| alltagsnah (66) | 0.5.2 Standard | 36 | 29 | 9,1 | 4,5 | 3 von 3 | 3 von 39 |
+| alltagsnah (66) | 0.5.2 Standard | 38 | 21 | 6,1 | 4,5 | 3 von 3 | 6 von 39 |
 | alltagsnah (66) | 0.5.2 „bei Unsicherheit“ | 73 | 29 | 4,5 | 0 | – | 24 von 39 |
 | ausgereifte Profile, 10–30 Proben je Kontakt (120) | 0.5.1 | 95 | 98 | 5,0 | 0 | – | 67 von 72 |
-| ausgereifte Profile (120) | 0.5.2 Standard | 42 | 18 | 5,8 | 2,5 | 3 von 3 | 6 von 72 |
+| ausgereifte Profile (120) | 0.5.2 Standard | 42 | 17 | 5,8 | 2,5 | 3 von 3 | 6 von 72 |
 | ausgereifte Profile (120) | 0.5.2 „bei Unsicherheit“ | 88 | 21 | 7,5 | 0 | – | 58 von 72 |
 | absichtlich schwer: viele Vertretungen, Doppelgänger (90) | 0.5.1 | 96 | 139 | 7,8 | 0 | – | 41 von 44 |
-| absichtlich schwer (90) | 0.5.2 Standard | 59 | 36 | 27,8 | 17,8 | 14 von 16 | 11 von 44 |
+| absichtlich schwer (90) | 0.5.2 Standard | 60 | 37 | 26,7 | 16,7 | 14 von 15 | 12 von 44 |
 
 Ohne Übersprechen auf dem Mikrofon sind die Werte für 0.5.2 praktisch gleich; 0.5.1 fragte dort in 86 von
 100 alltagsnahen Gesprächen. Die vielen Rückfragen von 0.5.1 mit offenem Headset kamen vor allem daher,
@@ -1103,7 +1113,10 @@ erscheint.
   (mindestens 9 dB unter Ihrer Stimme) und etwas später auf dem Mikrofon zu hören. Das ist kein Fehler und
   löst keine Warnung aus, nur einmalig einen ruhigen Hinweis. Wörter der Gegenseite, die die Transkription
   dadurch auch auf Ihrer Spur erkannt hat, werden dort entfernt und stehen nur einmal, bei der Gegenseite;
-  der Transkriptkopf vermerkt „Eigene Spur bereinigt“. Ihr eigenes Stimmprofil wird nur aus Stellen
+  der Transkriptkopf vermerkt „Eigene Spur bereinigt“. Entfernt wird nur ein Wort, das auf dem Mikrofon
+  mindestens 6 dB leiser ist als die eigene Sprechlautstärke – sagen beide „genau“, sprechen beide
+  gleichzeitig oder wird ein Satz der Gegenseite wiederholt, bleibt das eigene Wort stehen. Ohne gemessene
+  Lautstärkeverläufe (Aufnahmen vor 0.5.2 ohne Audio) wird nichts entfernt. Ihr eigenes Stimmprofil wird nur aus Stellen
   gebildet, an denen allein das Mikrofon aktiv ist – die Gegenseite gelangt nie hinein.
 - **Lautes Echo** (Lautsprecher, Bluetooth-Freisprechen, „Abhören“): Die Gegenseite ist fast so laut wie
   Sie oder die Mikrofonspur ist im Wesentlichen eine Kopie – dann warnt CallRecorder im Transkriptkopf, im
@@ -1542,7 +1555,8 @@ Microsoft-365-Connector in SharePoint lesen.
 
 Übergeben wird **eine Markdown-Datei**, benannt wie die Aufnahme
 (`2026-11-19_1400_Projekt-Jour-fixe.md`), mit einem YAML-Block am Anfang, kurzem Kopf (Titel,
-Datum/Uhrzeit, Teilnehmende – Namen, E-Mails nur bei `include_participant_emails = true` –,
+Datum/Uhrzeit, Teilnehmende – Namen, E-Mails nur bei `include_participant_emails = true` –, falls
+vorhanden die noch nicht bestätigten automatischen Sprechernamen aus dem Kopf von `summary.md`,
 Hinweis auf die bestätigte Einwilligung, Version und Modell) und dem Inhalt von `summary.md`.
 Der YAML-Block dient einem Assistenten zum Erkennen und Zusammenführen von Gesprächen (gleiche
 `recording_id` = dasselbe Gespräch, höhere `summary_version` = neuere Fassung):
@@ -1698,7 +1712,7 @@ Umgebung):
 | `repair <Ordner>` | unterbrochene Aufnahme reparieren und Audio abschließen |
 | `speakers <Ordner>` | erkannte Sprecher anzeigen |
 | `speakers report [--last N] [--names] [--out DATEI]` | Auswertung der Sprechererkennung über die letzten N Aufnahmen (Standard 50): Gründe für Rückfragen, Teilnehmerzahlen, Zweiergespräche, Statistik je Kontakt, als „eigene Stimme“ ausgeblendete Stimmen, Vergleich alte/neue Regeln; schreibt eine anonymisierte JSON-Datei nach `%LOCALAPPDATA%\CallRecorder\diagnostics` (`--names`: mit Namen) |
-| `speakers rebind --from JJJJ-MM-TT --to JJJJ-MM-TT [--apply]` | Termine neu zuordnen und Sprecher neu erkennen: findet Aufnahmen mit veraltetem Termin (falscher Tag), zeigt die Änderungen; `--apply` sichert vorher und wendet sie an |
+| `speakers rebind --from JJJJ-MM-TT --to JJJJ-MM-TT [--apply]` | Termine neu zuordnen und Sprecher neu erkennen: findet Aufnahmen mit veraltetem Termin (falscher Tag), zeigt die Änderungen; `--apply` sichert vorher und wendet sie an. Von Hand eingetragene Teilnehmende bleiben; selbst zugeordnete Termine („Termin zuordnen“) und durch die Aufbewahrung bereits reduzierte Aufnahmen bleiben unverändert |
 | `assign <Ordner> S1="Anna Beispiel" S2="Bernd" [--no-profile] [--resummarize]` | Sprecher zuordnen (ohne Dialog) |
 | `review <Ordner>` | Zuordnungsdialog öffnen |
 | `profiles list \| delete <Name/E-Mail/ID> \| delete-all` | Stimmprofile verwalten |

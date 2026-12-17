@@ -16,7 +16,7 @@ from callrec.models import AsrResult, AsrSegment, Person, SpeakerTurn, Word
 from callrec.review import Assignment, apply_assignments, set_participants
 from callrec.speakers import calibrate, leakage, trackcheck
 from callrec.speakers.calibrate import Calibrator
-from callrec.speakers.identify import RULE_KNOWN, Params, Voice, build_candidates, identify
+from callrec.speakers.identify import Params, Voice, build_candidates, identify
 from callrec.speakers.profiles import PlainFilePersistence, ProfileStore
 from tests.test_identify_041 import axis
 from tests.test_pipeline import make_pipeline, recording_with_voices, short_cfg
@@ -150,13 +150,24 @@ def test_elimination_without_profile_is_named_without_asking(store: ProfileStore
     assert not out["S1"].confirm and not out["S2"].confirm
 
 
-def test_adhoc_call_with_one_mature_voice_is_named(store: ProfileStore):
+def test_adhoc_call_with_one_mature_voice_is_preselected_not_named(store: ProfileStore):
+    """Names only for participants of the call: without a participant list a clearly matching mature profile is
+    offered pre-selected in the dialog (one click), the voice stays "Sprecher n" and nothing is learned."""
     mature_store(store)
     o = decide(store, [Voice("S1", voice("bernd", 1), 40.0)], [], has_participants=False)["S1"]
-    assert o.name == "Bernd" and o.rule == RULE_KNOWN and not o.confirm and o.learn == ""
-    # a stranger: no name
-    assert decide(store, [Voice("S1", voice("frida"), 40.0)], [], has_participants=False)["S1"].name == ""
-    # the old policy does not name ad-hoc voices
+    assert o.name == "" and o.rule == "" and not o.confirm and o.learn == ""
+    bernd = store.find("Bernd", "bernd@firma.de", "m")
+    assert bernd is not None
+    assert o.preselect == "Bernd" and o.preselect_profile_id == bernd.id and o.preselect_score is not None
+    assert o.explain["decision"] == "open" and o.explain["known_voice"] == "Bernd"
+    assert "vorausgewählt: Bernd" in o.why and "einmal bestätigen" in o.why
+    # a stranger: neither a name nor this pre-selection
+    stranger = decide(store, [Voice("S1", voice("frida"), 40.0)], [], has_participants=False)["S1"]
+    assert stranger.name == "" and "known_voice" not in stranger.explain
+    # policy "Nie": the same open voice (the chain never opens the dialog), still no name
+    never = decide(store, [Voice("S1", voice("bernd", 1), 40.0)], [], policy="never", has_participants=False)["S1"]
+    assert never.name == "" and never.learn == "" and not never.confirm
+    # the old policy does not name ad-hoc voices either
     assert decide(store, [Voice("S1", voice("bernd", 1), 40.0)], [], policy="uncertain",
                   has_participants=False)["S1"].name == ""
 
@@ -189,6 +200,49 @@ def test_transcript_header_marks_automatic_names_with_rule_and_evidence(store: P
     md = rec.transcript_path.read_text(encoding="utf-8")
     assert "**Automatisch benannt:** Kunde, Karl (einzige weitere Person des Termins, ohne Stimmvergleich)" in md
     assert rec.load_meta()["processing"]["identification"]["policy"] == "contradiction"
+
+
+# -- the summary (and through it the hand-over) says which names nobody checked ----------------------------------------
+def test_summary_and_handoff_mark_unreviewed_automatic_names_until_confirmed(store: ProfileStore, tmp_path: Path):
+    from callrec.handoff import build_summary_document
+
+    pipeline, _, summ = make_pipeline(store)
+    rec = recording_with_voices(tmp_path / "k", 760, 770)
+    set_participants(rec, [Person("Kunde, Karl", "karl@kunde.de")])
+    pipeline.run(rec)
+    line = "**Sprecher:** automatisch zugeordnet, nicht geprüft: Kunde, Karl"
+    summary = rec.summary_path.read_text(encoding="utf-8")
+    head, _sep, body = summary.partition("## Kurzfassung")
+    assert line in head and line not in body  # in the head, outside the generated sections
+    assert not any("nicht geprüft" in x for lines in summ.seen for x in lines)  # never sent to the model
+    assert rec.load_meta()["processing"]["summary"]["unreviewed_auto"] == ["Kunde, Karl"]
+    doc = build_summary_document(rec).markdown
+    _front_matter, header, rest = doc.split("\n---\n", 2)
+    assert f"- {line}" in header and "nicht geprüft" not in rest and "## Kurzfassung" in rest
+    # confirmed in "Sprecher zuordnen", summary regenerated: no line any more, in neither document
+    apply_assignments(rec, [Assignment("S1", "Kunde, Karl", save_profile=True)], store, lambda: None)
+    assert rec.load_speakers()["S1"].source == "manual"
+    pipeline.run(rec, {"summarize"})
+    assert "nicht geprüft" not in rec.summary_path.read_text(encoding="utf-8")
+    assert "nicht geprüft" not in build_summary_document(rec).markdown
+    assert rec.load_meta()["processing"]["summary"]["unreviewed_auto"] == []
+
+
+def test_summary_without_automatic_names_has_no_unreviewed_line():
+    from callrec.models import SpeakerInfo
+    from callrec.summary import render_summary_md
+    from callrec.transcript import unreviewed_auto_names
+
+    sp = {"S1": SpeakerInfo("S1", "Sprecher 1", name="Anna", source="manual"),
+          "S2": SpeakerInfo("S2", "Sprecher 2"),
+          "S3": SpeakerInfo("S3", "Sprecher 3", name="Bernd", source="auto"),
+          "S4": SpeakerInfo("S4", "Sprecher 4", name="Bernd", source="auto"),
+          "S5": SpeakerInfo("S5", "Sprecher 5", name="Clara", source="auto")}  # no text: not in the transcript
+    assert unreviewed_auto_names(sp, {"S1", "S2"}) == []
+    assert unreviewed_auto_names(sp, {"S1", "S3", "S4"}) == ["Bernd"]
+    assert "nicht geprüft" not in render_summary_md("T", "## Kurzfassung\nX", "m", "heute")
+    md = render_summary_md("T", "## Kurzfassung\nX", "m", "heute", unreviewed=["Bernd", "Clara"])
+    assert "**Sprecher:** automatisch zugeordnet, nicht geprüft: Bernd, Clara" in md
 
 
 # -- the guided processing ----------------------------------------------------------------------------------------------
@@ -302,7 +356,9 @@ def test_remote_voice_leaking_into_the_mic_is_never_taken_for_you():
     new = trackcheck.check(_asr(mic_words), _asr(remote_words), turns, embs, axis(1),
                            leak=leakage.analyse(mic, rem, turns))
     assert new.self_suspects == {} and new.mic_echo and any("Mikrofon zu hören" in w for w in new.warnings)
-    drop = leakage.leaked_mic_words(_asr(mic_words), _asr(remote_words), turns, leakage.echo_source(new.to_dict()))
+    lk = leakage.analyse(mic, rem, turns)
+    drop = leakage.leaked_mic_words(_asr(mic_words), _asr(remote_words), turns, leakage.echo_source(new.to_dict()),
+                                    mic_db=leakage.to_db(mic), own_level_db=lk.own_level_db)
     assert len(drop) == 7  # exactly the leaked copies; your own words stay
     kept = leakage.without_words(_asr(mic_words), drop)
     assert [s.text for s in kept.segments] == [f"mein{i}" for i in range(10)]
@@ -314,8 +370,10 @@ def test_sidetone_is_measured_and_never_removed_from_the_mic():
     remote = [(1.0 + i, f"wort{i}") for i in range(10)] + [(t + 0.05, w) for t, w in mine]
     rep = trackcheck.check(_asr(mine), _asr(remote), turns, {}, None, leak=leakage.analyse(mic, rem, turns))
     assert rep.measured_self("S2") and not rep.measured_self("S1") and "S1" not in rep.self_suspects
+    lk = leakage.analyse(mic, rem, turns)
     assert leakage.echo_source(rep.to_dict()) is None or not leakage.leaked_mic_words(
-        _asr(mine), _asr(remote), turns, leakage.echo_source(rep.to_dict()))
+        _asr(mine), _asr(remote), turns, leakage.echo_source(rep.to_dict()), mic_db=leakage.to_db(mic),
+        own_level_db=lk.own_level_db)
 
 
 def test_echo_recording_is_named_and_the_duplicates_are_removed(store: ProfileStore, tmp_path: Path):
@@ -568,7 +626,8 @@ def test_open_headset_leak_is_a_calm_hint_not_an_alarm():
     rep = trackcheck.check(_asr(mic_words), _asr(remote_words), turns, {"S1": axis(1)}, axis(2), leak=leak)
     assert rep.info == [trackcheck.HEADSET_LEAK_INFO] and rep.warnings == []  # no "Mikrofon prüfen" banner
     assert rep.mic_echo and not rep.mic_unreliable and rep.self_suspects == {}
-    drop = leakage.leaked_mic_words(_asr(mic_words), _asr(remote_words), turns, leakage.echo_source(rep.to_dict()))
+    drop = leakage.leaked_mic_words(_asr(mic_words), _asr(remote_words), turns, leakage.echo_source(rep.to_dict()),
+                                    mic_db=leakage.to_db(mic), own_level_db=leak.own_level_db)
     assert len(drop) == 8  # the copies go, your own words stay
     # a loud copy (speaker, -6 dB) is a real problem and still warns
     mic, rem, turns = _headset(0.5)

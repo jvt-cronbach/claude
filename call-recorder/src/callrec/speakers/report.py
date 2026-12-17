@@ -50,7 +50,7 @@ def reason_bucket(d: dict[str, Any]) -> str:
     if dec == "mismatch":
         return "profile_mismatch"
     if dec == "guard":
-        return "uninvited_close"
+        return "participant_close" if d.get("participant_rival") else "uninvited_close"
     if dec == "duplicate":
         return "duplicate"
     if dec == "never":
@@ -86,6 +86,7 @@ REASON_TEXT = {
     "below_threshold": "Ähnlichkeit unter der Schwelle",
     "margin": "nicht eindeutig (zu geringer Abstand)",
     "uninvited_close": "nicht eingeladene bekannte Stimme ähnlich",
+    "participant_close": "Stimme passt zu einer anderen Person der Einladung (abgesagt/optional)",
     "never_mode": "„nie automatisch“ eingestellt",
     "all_profiled_taken": "alle Teilnehmenden mit Profil schon vergeben",
     "profile_mismatch": "Stimme passt nicht zum Profil der eingeladenen Person",
@@ -169,7 +170,7 @@ def contact_stats(profiles: list[Any], cal: Any) -> list[dict[str, Any]]:
             "mature": bool(m.mature) if m else None, "maturity_samples": m.confirmed if m else None,
             "corroborated": m.corroborated if m else None, "device_situations": m.devices if m else None,
             "same_person_raw_q05_q25_q50_q75": _q(same_raw), "same_person_calibrated_q05_q25_q50_q75": _q(same_cal),
-            "recognised": sum(v for k, v in how.items() if k in AUTO_HOW or k == "known"),
+            "recognised": sum(v for k, v in how.items() if k in AUTO_HOW),
             "confirmed_after_question": how.get("confirmed", 0), "named_by_you": how.get("manual", 0),
             "corrected": how.get("corrected", 0),
         })

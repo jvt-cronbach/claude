@@ -258,7 +258,11 @@ OllamaSummarizer = LlmSummarizer
 
 
 def render_summary_md(title: str, body: str, model: str, created: str, local: bool = True, provider: str = "",
-                      notice: str = "") -> str:
+                      notice: str = "", unreviewed: list[str] | None = None) -> str:
+    """``unreviewed``: speaker names assigned automatically and not confirmed (one line in the head - written
+    here, outside the generated text; the language model never sees it)."""
+    from callrec.transcript import unreviewed_line
+
     if provider == "anthropic":
         note = (f"_Automatisch erstellt mit Claude ({model}) über die Anthropic-API am {created} – das Transkript "
                 "wurde dafür an Anthropic übertragen. Bitte vor Weitergabe prüfen._")
@@ -267,7 +271,9 @@ def render_summary_md(title: str, body: str, model: str, created: str, local: bo
         via = f" (Anbieter: {provider})" if provider else ""
         note = f"_Automatisch {where} erstellt mit {model}{via} am {created}. Bitte vor Weitergabe prüfen._"
     warn = f"> **Achtung – Aufnahme unvollständig:** {notice}\n\n" if notice else ""
-    return f"# Zusammenfassung: {title}\n\n{note}\n\n{warn}{body}\n"
+    line = unreviewed_line(unreviewed or [])
+    speakers = f"{line}\n\n" if line else ""
+    return f"# Zusammenfassung: {title}\n\n{note}\n\n{speakers}{warn}{body}\n"
 
 
 def missing_sections(body: str) -> list[str]:
