@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "version": "0.5.1",
-  "commit": "a8c7d89e9a585f282eb0615ca87e65649eac821f",
+  "commit": "dfc981331287bcccb8a2418962a9dab1a04e8607",
   "date": "2026-12-17",
   "notes": [
     "Terminliste immer vom heutigen Tag: Lief CallRecorder über Tage im Infobereich, zeigte die neue Oberfläche weiter die Termine des Tages, an dem sie zuletzt geladen wurde – und „Aufnahme starten“ konnte eine Aufnahme nach einem Termin von Montag benennen und dessen Teilnehmende übernehmen (falsche Namen in Transkript und Zusammenfassung). Jetzt wird die Liste immer für den aktuellen Tag gebildet, Termine eines anderen Tages werden nie als heutige angeboten, und eine neue Aufnahme bekommt nur einen Termin von heute.",
